@@ -160,7 +160,7 @@ async def delete_entry(library: str, entry_id: str) -> bool:
     return result.endswith("1")
 
 
-async def search(library: str, query: str, top_k: int = 5) -> list[dict[str, Any]]:
+async def search(library: str, query: str, top_k: int = 5, *, prepared_vector: str | None = None, embedding_prepared: bool = False) -> list[dict[str, Any]]:
     spec = _spec(library)
     if not query.strip():
         raise HTTPException(422, "query is required")
@@ -170,7 +170,7 @@ async def search(library: str, query: str, top_k: int = 5) -> list[dict[str, Any
         raise HTTPException(503, "知识库数据库未配置，请设置 DATABASE_URL")
     async with pool.acquire() as conn:
         try:
-            vector = vector_literal(encode_query(query))
+            vector = prepared_vector if embedding_prepared else vector_literal(encode_query(query))
         except (RuntimeError, OSError):
             vector = None
         if vector is None:

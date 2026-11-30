@@ -4,6 +4,7 @@ import {
   BookOpen,
   FolderKanban,
   LayoutDashboard,
+  KeyRound,
   Loader2,
   PanelLeftClose,
   PanelLeftOpen,
@@ -19,6 +20,7 @@ const NAV_ITEMS = [
   { to: '/projects', label: '项目管理', icon: FolderKanban },
   { to: '/knowledge', label: '知识管理', icon: BookOpen },
   { to: '/permissions', label: '权限管理', icon: ShieldCheck },
+  { to: '/api-configs', label: 'API 配置', icon: KeyRound },
   { to: '/settings', label: '设置', icon: Settings },
 ];
 

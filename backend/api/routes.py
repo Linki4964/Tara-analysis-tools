@@ -8,6 +8,7 @@ from fastapi.concurrency import run_in_threadpool
 from backend.schemas import (
     ApiConfigRequest,
     AssetRequest,
+    AssetInventoryPreviewRequest,
     AttackPathRequest,
     DiagramItemDefinitionRequest,
     DiagramRequest,
@@ -18,7 +19,10 @@ from backend.schemas import (
     ThreatRequest,
 )
 from backend.services.file_extraction import extract_upload
+from backend.services.diagram_document import extract_diagram_document, MAX_DIAGRAM_FILE_BYTES
 from backend import rag as knowledge
+from backend.rag.embeddings import encode_query, vector_literal
+from backend.services import asset_request_status
 from backend.services.asset_import import parse_assets_with_ai
 from backend.core.database import is_database_configured
 from tara_core.config import (
@@ -26,7 +30,6 @@ from tara_core.config import (
     build_provider_info,
     clear_runtime_config,
     delete_saved_config,
-    get_current_api_key,
     get_runtime_config,
     list_saved_configs,
     resolve_provider,
@@ -34,8 +37,10 @@ from tara_core.config import (
     set_runtime_config,
 )
 from tara_core.llm import LLMError, call_llm_with_info
-from tara_core.providers import describe_providers, is_masked_key
+from tara_core.providers import describe_providers, mask_key
+from tara_core.config_store import ConfigStoreError
 from tara_core import services
+from tara_core.inventory_preview import preview_asset_inventory
 from tara_core.export_excel import export_to_excel
 from backend.services.run_store import (
     complete_run,
@@ -57,13 +62,6 @@ def to_payload(request) -> dict:
     if hasattr(request, "model_dump"):
         return request.model_dump()
     return request.dict()
-
-
-def _is_masked_key(api_key: str) -> bool:
-    """Whether the submitted key is a masked echo of an already-stored key."""
-    if not is_masked_key(api_key):
-        return False
-    return bool(get_current_api_key())
 
 
 def service_response(payload: dict):
@@ -114,6 +112,35 @@ async def _rag_context(libraries: list[str], query: str) -> str:
     return "\n".join(blocks)
 
 
+async def _canvas_asset_rag_context(query: str, progress_id: str | None) -> str:
+    """The canvas asks the same query of three libraries. Reuse its embedding.
+
+    Only this interactive route offloads the blocking embedding call; no
+    changes to other analysis stages or knowledge content.
+    """
+    if not query.strip() or not is_database_configured():
+        asset_request_status.update(progress_id, "knowledge", "未配置知识库，跳过知识检索")
+        return ""
+    asset_request_status.update(progress_id, "embedding", "等待本地 BGE 向量服务（单次读取超时为 120 秒）")
+    try:
+        vector = await run_in_threadpool(lambda: vector_literal(encode_query(query)))
+    except Exception:
+        vector = None
+    blocks = []
+    labels = {"assets": "资产模板库", "golden-cases": "案例库", "corrections": "纠错库"}
+    for library, label in labels.items():
+        detail = f"检索{label}" + ("（向量不可用，按关键词检索）" if vector is None else "")
+        asset_request_status.update(progress_id, "knowledge", detail)
+        try:
+            rows = await knowledge.search(library, query, 3, prepared_vector=vector, embedding_prepared=True)
+            for row in rows:
+                row.pop("relevance", None)
+                blocks.append(f"[{library}] {row}")
+        except Exception:
+            continue
+    return "\n".join(blocks)
+
+
 def _append_rag(payload: dict, field: str, context: str) -> None:
     if context:
         payload[field] = f"{payload.get(field, '')}\n\n【RAG 专家知识，仅作分析依据】\n{context}".strip()
@@ -129,148 +156,147 @@ def get_providers():
     return {"success": True, "providers": describe_providers()}
 
 
-@router.get("/config")
-def get_config():
-    """Return the current API configuration (key masked)."""
-    return {"success": True, "config": get_runtime_config()}
-
-
-@router.post("/config")
-def set_config(request: ApiConfigRequest):
-    """Set runtime API configuration.
-
-    The settings page loads the masked key from ``GET /api/config`` and posts it
-    back unchanged when the user edits only the model or base URL.  Without this
-    guard that round-trip would overwrite the stored key with its masked form
-    (``sk-a****wxyz``), silently destroying it.  So a key that is clearly a mask
-    is treated as "unchanged" rather than as a new value.
-    """
-    api_key = request.api_key or ""
-    if _is_masked_key(api_key):
-        api_key = get_current_api_key()
-
-    set_runtime_config(
-        provider=request.provider,
-        api_key=api_key,
-        model=request.model or "",
-        base_url=request.base_url or "",
+def _config_error(error: ValueError):
+    return JSONResponse(
+        status_code=500 if isinstance(error, ConfigStoreError) else 400,
+        content={"success": False, "message": str(error)},
     )
+
+
+def _config_status():
     info = resolve_provider()
     return {
-        "success": True,
         "provider": info.provider if info else "none",
         "model": info.model if info else None,
         "hasApiKey": bool(info),
     }
 
 
+@router.get("/config")
+def get_config():
+    """Return the current persistent API configuration (key masked)."""
+    try:
+        return {"success": True, "config": get_runtime_config()}
+    except ConfigStoreError as error:
+        return _config_error(error)
+
+
+@router.post("/config")
+def set_config(request: ApiConfigRequest):
+    """Save and activate a named configuration in the project's .env."""
+    try:
+        entry = set_runtime_config(
+            provider=request.provider,
+            api_key=request.api_key or "",
+            model=request.model or "",
+            base_url=request.base_url or "",
+            name=request.name,
+            original_name=request.original_name,
+            keep_key=request.keep_key,
+            use_env_key=request.use_env_key,
+        )
+        return {"success": True, "entry": entry, **_config_status()}
+    except ValueError as error:
+        return _config_error(error)
+
+
 @router.post("/config/test")
 def test_config(request: ApiConfigRequest):
-    """Test the values currently in the form without saving them."""
-    api_key = request.api_key or ""
-    if _is_masked_key(api_key):
-        api_key = get_current_api_key()
+    """Test form values without saving or changing the current profile."""
+    info = None
     try:
-        # An untouched settings form represents the active .env configuration.
-        # Test it in-place without ever sending its secret back to the browser.
-        if request.provider == "auto" and not api_key and not request.model and not request.base_url:
+        if (
+            request.provider == "auto" and not request.api_key and not request.model
+            and not request.base_url and not request.keep_key and request.original_name is None
+        ):
             info = resolve_provider()
             if not info:
                 raise ValueError("No active API configuration was found.")
         else:
             info = build_provider_info(
                 request.provider,
-                api_key,
+                request.api_key or "",
                 request.model or "",
                 request.base_url or "",
+                original_name=request.original_name,
+                keep_key=request.keep_key,
+                use_env_key=request.use_env_key,
             )
         started = perf_counter()
-        answer = call_llm_with_info(
-            info,
-            "Reply with exactly OK.",
-            "Connection test",
-            temperature=0,
-            max_tokens=8,
-        )
+        answer = call_llm_with_info(info, "Reply with exactly OK.", "Connection test", temperature=0, max_tokens=8)
         if not answer.strip():
             raise LLMError("The model returned an empty answer.", 502)
-        latency_ms = round((perf_counter() - started) * 1000)
         return {
             "success": True,
             "provider": info.provider,
             "model": info.model,
             "baseUrl": info.base_url,
-            "latencyMs": latency_ms,
+            "latencyMs": round((perf_counter() - started) * 1000),
         }
     except ValueError as error:
-        return JSONResponse(status_code=400, content={"success": False, "message": str(error)})
+        return _config_error(error)
     except LLMError as error:
-        return JSONResponse(
-            status_code=error.status_code,
-            content={"success": False, "message": str(error)},
-        )
+        message = str(error)
+        if info and info.api_key:
+            message = message.replace(info.api_key, mask_key(info.api_key))
+        return JSONResponse(status_code=error.status_code, content={"success": False, "message": message})
 
 
 @router.delete("/config")
 def delete_config():
-    """Clear runtime API config and fall back to .env."""
-    clear_runtime_config()
-    info = resolve_provider()
-    return {
-        "success": True,
-        "provider": info.provider if info else "none",
-        "model": info.model if info else None,
-        "hasApiKey": bool(info),
-    }
+    """Deactivate a named profile without deleting any saved configuration."""
+    try:
+        clear_runtime_config()
+        return {"success": True, **_config_status()}
+    except ConfigStoreError as error:
+        return _config_error(error)
 
-
-# ---- Saved named configs (switch between multiple keys) ----
 
 @router.get("/configs")
 def get_configs():
-    """List all saved configs + current runtime config."""
-    return {
-        "success": True,
-        "current": get_runtime_config(),
-        "saved": list_saved_configs(),
-    }
+    """List persistent profiles and the currently selected configuration."""
+    try:
+        return {"success": True, "current": get_runtime_config(), "saved": list_saved_configs()}
+    except ConfigStoreError as error:
+        return _config_error(error)
 
 
 @router.post("/configs")
 def create_config(payload: dict):
-    """Save the current runtime config with a name."""
-    name = (payload or {}).get("name", "").strip()
-    if not name:
-        return JSONResponse(status_code=400, content={"success": False, "message": "name is required"})
-    entry = save_current_config(name)
-    if not entry:
-        return JSONResponse(status_code=400, content={"success": False, "message": "No runtime config to save."})
-    return {"success": True, "entry": entry}
+    """Save a copy of the currently selected configuration with a new name."""
+    try:
+        name = (payload or {}).get("name", "")
+        if not isinstance(name, str):
+            raise ValueError("Configuration name must be text.")
+        entry = save_current_config(name)
+        if not entry:
+            raise ValueError("No active API configuration to save.")
+        return {"success": True, "entry": entry}
+    except ValueError as error:
+        return _config_error(error)
 
 
 @router.post("/configs/{name}/activate")
 def activate_config(name: str):
-    """Switch to a previously saved config."""
-    entry = activate_saved_config(name)
-    if not entry:
-        return JSONResponse(status_code=404, content={"success": False, "message": f"Config '{name}' not found."})
-    info = resolve_provider()
-    return {
-        "success": True,
-        "provider": info.provider if info else "none",
-        "model": info.model if info else None,
-        "hasApiKey": bool(info),
-        "entry": entry,
-    }
+    """Switch to a saved profile and persist that selection."""
+    try:
+        entry = activate_saved_config(name)
+        if not entry:
+            return JSONResponse(status_code=404, content={"success": False, "message": "Configuration not found."})
+        return {"success": True, "entry": entry, **_config_status()}
+    except ValueError as error:
+        return _config_error(error)
 
 
 @router.delete("/configs/{name}")
 def delete_config_entry(name: str):
-    """Delete a saved config."""
-    ok = delete_saved_config(name)
-    if not ok:
-        return JSONResponse(status_code=404, content={"success": False, "message": f"Config '{name}' not found."})
-    return {"success": True}
+    """Delete only the named saved profile."""
+    try:
+        if not delete_saved_config(name):
+            return JSONResponse(status_code=404, content={"success": False, "message": "Configuration not found."})
+        return {"success": True, **_config_status()}
+    except ConfigStoreError as error:
+        return _config_error(error)
 
 
 # ---- Analysis Run persistence ----
@@ -469,20 +495,50 @@ async def extract_item_definition(request: ItemDefinitionRequest):
 @router.post("/extract-diagram-item-definition")
 async def extract_diagram_item_definition(request: DiagramItemDefinitionRequest):
     payload = to_payload(request)
-    result = run_service(services.extract_item_definition_from_diagram, payload)
+    result = await run_in_threadpool(run_service, services.extract_item_definition_from_diagram, payload)
     if isinstance(result, dict) and result.get("success") is not False:
         await _maybe_save_step(payload.get("runId"), 1, "item_definition", result)
     return result
 
 
+@router.post("/preview-asset-inventory")
+async def preview_asset_inventory_route(request: AssetInventoryPreviewRequest):
+    # Read-only preview: deliberately no runId, RAG, or step persistence.
+    return await run_in_threadpool(run_service, preview_asset_inventory, to_payload(request))
+
+
+@router.get("/asset-request-status/{progress_id}")
+async def get_asset_request_status(progress_id: str):
+    status = asset_request_status.get(progress_id)
+    if status is None:
+        return JSONResponse(status_code=404, content={"success": False, "message": "本次请求暂无进度记录"})
+    return JSONResponse(content={"success": True, **status}, headers={"Cache-Control": "no-store"})
+
+
 @router.post("/generate-assets")
 async def generate_assets(request: AssetRequest):
     payload = to_payload(request)
-    _append_rag(payload, "optionalInfo", await _rag_context(["assets", "golden-cases", "corrections"], payload.get("systemDescription", "")))
-    result = run_service(services.generate_assets, payload)
-    if isinstance(result, dict) and result.get("success") is not False:
-        await _maybe_save_step(payload.get("runId"), 2, "assets", result)
-    return result
+    from_diagram = payload.get("fromDiagram") is True
+    progress_id = asset_request_status.normalize_id(payload.pop("progressId", None)) if from_diagram else None
+    try:
+        if from_diagram:
+            asset_request_status.update(progress_id, "knowledge", "正在准备知识库")
+            context = await _canvas_asset_rag_context(payload.get("systemDescription") or "", progress_id)
+        else:
+            context = await _rag_context(["assets", "golden-cases", "corrections"], payload.get("systemDescription", ""))
+        _append_rag(payload, "optionalInfo", context)
+        asset_request_status.update(progress_id, "model", "等待 AI 返回完整资产数据")
+        result = await run_in_threadpool(run_service, services.generate_assets, payload)
+        if isinstance(result, dict) and result.get("success") is not False:
+            asset_request_status.update(progress_id, "saving", "模型响应已返回，正在保存结果")
+            await _maybe_save_step(payload.get("runId"), 2, "assets", result)
+            asset_request_status.update(progress_id, "complete", "完整资产结果已返回，等待人工审核")
+        else:
+            asset_request_status.update(progress_id, "failed", "资产请求失败")
+        return result
+    except Exception:
+        asset_request_status.update(progress_id, "failed", "资产请求失败")
+        raise
 
 
 @router.post("/analyze-threats")
@@ -528,7 +584,23 @@ async def generate_diagram_route(request: DiagramRequest):
     ArchModel for a modify round-trip) and returns a normalized ArchModel which the
     frontend auto-layouts and renders as a standards vector image.
     """
-    return run_service(services.generate_diagram, to_payload(request))
+    return await run_in_threadpool(run_service, services.generate_diagram, to_payload(request))
+
+
+@router.post("/generate-diagram-from-document")
+async def generate_diagram_from_document(file: UploadFile = File(...)):
+    """Extract the document and generate an editable, documented architecture."""
+    try:
+        content = await file.read(MAX_DIAGRAM_FILE_BYTES + 1)
+        filename = file.filename or "uploaded"
+        extracted_text = await run_in_threadpool(extract_diagram_document, filename, content)
+        return await run_in_threadpool(
+            run_service,
+            services.generate_document_diagram,
+            {"filename": filename, "extractedText": extracted_text},
+        )
+    finally:
+        await file.close()
 
 
 @router.post("/export-excel")

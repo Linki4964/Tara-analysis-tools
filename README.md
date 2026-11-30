@@ -60,11 +60,20 @@ RAG_EMBEDDING_BASE_URL=http://127.0.0.1:7078/v1
 RAG_EMBEDDING_MODEL_NAME=bge-small-zh-v1.5
 RAG_EMBEDDING_DIMENSION=512
 
-# AI 服务；也可在前端设置页面配置
+# AI 服务；也可在前端 API 配置页面配置
 API_PROVIDER=auto
 ```
 
 `.env` 包含数据库密码和 API 密钥，不要提交到 Git。
+
+## API 配置管理
+
+在独立的「API 配置」页面点击「新建配置」，填写配置名称、服务商、API Key、模型和 API 地址，点击「保存并启用」即可。可以在列表中管理多套配置并切换当前模型。
+
+- 配置列表及当前启用项保存在 `.env` 的 `TARA_API_CONFIG_STORE` 管理字段中，刷新或重启后自动恢复。
+- 兼容原来的 `.tara_configs.json` 命名配置；如该文件存在，首次读取会迁移至 `.env`，原文件保留，不自动猜测旧的启用状态。
+- 原有的环境变量以及配置保留；「恢复环境默认」仅取消启用状态，不删除命名配置。
+- API Key 仅在后端保存和使用，前端仅显示脱敏值。`.env` 仍是包含明文密钥的敏感文件，不可提交 Git 或公开分享。
 
 ## BGE Embedding 服务
 
@@ -97,6 +106,13 @@ npm run dev:frontend
 ```bash
 curl http://127.0.0.1:8000/api/health
 ```
+
+## 文档自动生成架构图
+
+在结构图页的 AI 输入框左侧点击「上传文档」，选择 DOCX、PDF、XLSX、CSV、TXT、MD 或 JSON 文件（上限 20 MB、可读文字 40,000 字符）。
+系统解析文字并通过当前 AI 服务识别相关项、部件、功能、正常数据流和系统边界，自动绘制可编辑的草图。原有图形可通过撤销恢复。
+
+扫描版 PDF 需先 OCR；文档文字会发送到已配置的 AI 服务，请仅上传允许处理的资料，并对生成的图形进行人工复核。
 
 ## RAG 代码
 

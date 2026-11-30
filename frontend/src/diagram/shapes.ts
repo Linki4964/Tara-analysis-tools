@@ -15,6 +15,7 @@
 
 import { layoutModel } from './layout';
 import { measureText } from './text';
+import { clearSegment, inflate, overlaps, routeBetween, simplify, type Box, type Point } from './routing';
 import {
   BOUNDARY_STYLE,
   CATEGORY_STYLE,
@@ -98,8 +99,8 @@ export const TOOL_STYLE: Record<Exclude<ToolId, 'select' | 'text'>, ToolStyle> =
   rect:        { fill: '#ffffff', stroke: STROKE_DEF, strokeWidth: 1.8, dashed: false, fontSize: 13, color: '#1e293b', headerFill: null, labelBg: false },
   dashedRect:  { fill: 'rgba(248,250,252,0.6)', stroke: BORDER_GRAY, strokeWidth: 1.6, dashed: true, fontSize: 13, color: '#475569', headerFill: null, labelBg: false },
   circle:      { fill: '#ffffff', stroke: STROKE_DEF, strokeWidth: 1.8, dashed: false, fontSize: 12, color: '#1e293b', headerFill: null, labelBg: false },
-  arrowSingle: { fill: 'none', stroke: FLOW_GRAY, strokeWidth: 1.8, dashed: false, fontSize: 12, color: FLOW_GRAY, headerFill: null, labelBg: false },
-  arrowDouble: { fill: 'none', stroke: FLOW_GRAY, strokeWidth: 1.8, dashed: false, fontSize: 12, color: FLOW_GRAY, headerFill: null, labelBg: false },
+  arrowSingle: { fill: 'none', stroke: FLOW_GRAY, strokeWidth: 1.8, dashed: false, fontSize: 12, color: FLOW_GRAY, headerFill: null, labelBg: true },
+  arrowDouble: { fill: 'none', stroke: FLOW_GRAY, strokeWidth: 1.8, dashed: false, fontSize: 12, color: FLOW_GRAY, headerFill: null, labelBg: true },
 };
 
 export const DEFAULT_FONT = 14;
@@ -431,7 +432,7 @@ export function arrowPolylinePoints(s: DrawShape): Array<{ x: number; y: number 
   const end = { x: s.x2, y: s.y2 };
   let bends = s.bends ?? [];
   const candidate = [start, ...bends, end];
-  const isOrthogonal = bends.length > 0 && candidate.every((point, index) => {
+  const isOrthogonal = candidate.every((point, index) => {
     if (index === 0) return true;
     const previous = candidate[index - 1];
     return Math.abs(previous.x - point.x) < 0.01 || Math.abs(previous.y - point.y) < 0.01;
@@ -444,7 +445,7 @@ export function arrowPolylinePoints(s: DrawShape): Array<{ x: number; y: number 
     const endSide: SideId = s.cbSide ?? (horizontal ? (dx >= 0 ? 'w' : 'e') : (dy >= 0 ? 'n' : 's'));
     bends = orthogonalBends(start, end, startSide, endSide);
   }
-  return [start, ...bends, end];
+  return simplify([start, ...bends, end]);
 }
 
 /**
@@ -453,37 +454,147 @@ export function arrowPolylinePoints(s: DrawShape): Array<{ x: number; y: number 
  * & idempotent — freehand arrows pass through untouched.
  */
 export function resolveConnectors(shapes: DrawShape[]): DrawShape[] {
-  const byId = new Map<string, DrawShape>();
-  for (const s of shapes) byId.set(s.id, s);
-  return shapes.map((s) => {
+  const byId = new Map(shapes.map(s => [s.id, s]));
+  // Dashed trust boundaries are traversable containers, not obstacles.
+  const solids = shapes.filter(s => (s.kind === 'rect' && !s.dashed) || s.kind === 'circle');
+  const obstacleBoxes = solids.map(s => ({ id: s.id, box: rectOf(s) }));
+  const pairs = new Map<string, number>();
+  return shapes.map(s => {
     if (s.kind !== 'arrow') return s;
     const a = s.ca ? anchorOf(byId.get(s.ca)) : null;
     const b = s.cb ? anchorOf(byId.get(s.cb)) : null;
+    if (!a && !b) return { ...s, ca: null, cb: null, caSide: null, cbSide: null };
     const farA = b ? shapeCenter(b) : { x: s.x2, y: s.y2 };
     const farB = a ? shapeCenter(a) : { x: s.x1, y: s.y1 };
-    const pa = a ? (s.caSide ? sidePointOf(a, s.caSide) : clipToShape(a, farA.x, farA.y)) : { x: s.x1, y: s.y1 };
-    const pb = b ? (s.cbSide ? sidePointOf(b, s.cbSide) : clipToShape(b, farB.x, farB.y)) : { x: s.x2, y: s.y2 };
+    const sideA = a ? (s.caSide ?? nearestSidePoint(a, farA.x, farA.y).side) : null;
+    const sideB = b ? (s.cbSide ?? nearestSidePoint(b, farB.x, farB.y).side) : null;
+    const pa = a && sideA ? sidePointOf(a, sideA) : { x: s.x1, y: s.y1 };
+    const pb = b && sideB ? sidePointOf(b, sideB) : { x: s.x2, y: s.y2 };
+    const key = [a?.id ?? s.id, b?.id ?? s.id].sort().join('|');
+    const n = pairs.get(key) ?? 0;
+    pairs.set(key, n + 1);
+    const lane = (n % 2 ? 1 : -1) * Math.ceil(n / 2) * 24;
+    // Prefer separated lanes with a generous clearance. When boxes are very
+    // close in a manually edited diagram, retry with smaller valid margins.
+    let route: Point[] | null = null;
+    for (const [clearance, stub, extra] of [[12,24,Math.min(Math.abs(lane),36)], [12,24,0], [4,12,0], [0,4,0]]) {
+      const start = sideA ? { x: pa.x + sideVector(sideA).x * stub, y: pa.y + sideVector(sideA).y * stub } : pa;
+      const end = sideB ? { x: pb.x + sideVector(sideB).x * stub, y: pb.y + sideVector(sideB).y * stub } : pb;
+      const obstacles = obstacleBoxes.map(o => ({ id: o.id, box: inflate(o.box, clearance + (o.id !== a?.id && o.id !== b?.id ? extra : 0)) }));
+      const startClear = clearSegment(pa, start, obstacles.filter(o => o.id !== a?.id).map(o => o.box));
+      const endClear = clearSegment(end, pb, obstacles.filter(o => o.id !== b?.id).map(o => o.box));
+      if (startClear && endClear) route = routeBetween(start, end, obstacles.map(o => o.box), lane);
+      if (route) break;
+    }
+    const bends = route ? simplify([pa, ...route, pb]).slice(1, -1) : orthogonalBends(pa, pb, sideA, sideB);
     return {
       ...s,
-      ca: a ? s.ca : null,
-      cb: b ? s.cb : null,
-      caSide: a ? (s.caSide ?? null) : null,
-      cbSide: b ? (s.cbSide ?? null) : null,
-      x1: pa.x, y1: pa.y,
-      x2: pb.x, y2: pb.y,
-      bends: a && b ? orthogonalBends(pa, pb, s.caSide, s.cbSide) : (s.bends ?? []),
+      ca: a ? s.ca : null, cb: b ? s.cb : null,
+      caSide: sideA, cbSide: sideB,
+      x1: pa.x, y1: pa.y, x2: pb.x, y2: pb.y,
+      bends,
     };
   });
+}
+
+/** Inline SVG label geometry shared by rendering, editing, hit-testing and fitting. */
+export interface EdgeLabel extends Box {
+  lines: string[];
+  font: number;
+}
+
+function edgeLabelLines(text: string, font: number): string[] {
+  const lines: string[] = [];
+  for (const paragraph of text.split('\n')) {
+    let line = '';
+    for (const c of paragraph) {
+      if (line && measureText(line + c, font) > 180) { lines.push(line); line = ''; }
+      line += c;
+    }
+    lines.push(line);
+  }
+  return lines;
+}
+
+/** White title badge across the upper-left edge of a manually named boundary. */
+export function boundaryTitleBounds(s: DrawShape): Box | null {
+  if (!(s.kind === 'dashedRect' || (s.kind === 'rect' && s.dashed)) || !s.text || s.headerFill) return null;
+  const h = s.text.split('\n').length * s.fontSize * 1.25 + 4;
+  return { x: s.x + 8, y: s.y - h / 2, w: textWidth(s.text, s.fontSize) + 12, h };
+}
+
+export function edgeLabels(shapes: DrawShape[]): Map<string, EdgeLabel> {
+  const labels = new Map<string, EdgeLabel>();
+  const occupied: Box[] = shapes.filter(s =>
+    (s.kind === 'rect' && !s.dashed) || s.kind === 'circle' || s.kind === 'text'
+  ).map(s => inflate(boundsOf(s), 4));
+  for (const s of shapes) {
+    const title = boundaryTitleBounds(s);
+    if (title) occupied.push(inflate(title, 4));
+  }
+  const arrows = shapes.filter(s => s.kind === 'arrow');
+  const paths = new Map(arrows.map(s => [s.id, arrowPolylinePoints(s)]));
+  for (const s of arrows) {
+    if (!s.text) continue;
+    const font = s.fontSize || 12;
+    const lines = edgeLabelLines(s.text, font);
+    const w = Math.max(...lines.map(l => measureText(l, font))) + 12;
+    const h = lines.length * font * 1.25 + 4;
+    const points = paths.get(s.id)!;
+    const segments = points.slice(1).map((b, i) => ({ a: points[i], b, length: Math.hypot(b.x - points[i].x, b.y - points[i].y) }))
+      .filter(seg => seg.length > 0).sort((a, b) => b.length - a.length);
+    const candidates: Array<{ rect: Box; score: number }> = [];
+    for (const { a, b, length } of segments) {
+      const horizontal = a.y === b.y;
+      for (const t of [0.5, 0.33, 0.67, 0.2, 0.8, 0.1, 0.9]) {
+        const x = a.x + (b.x - a.x) * t;
+        const y = a.y + (b.y - a.y) * t;
+        for (const offset of [0, 1, -1, 2, -2, 3, -3]) {
+          const rect = { x: x - w / 2 + (horizontal ? 0 : offset * (w / 2 + 8)), y: y - h / 2 + (horizontal ? offset * (h + 6) : 0), w, h };
+          if (occupied.some(o => overlaps(inflate(rect, 4), o))) continue;
+          // Other paths may cross a label; prefer positions with fewer crossings.
+          let crossings = 0;
+          for (const [id, path] of paths) {
+            if (id === s.id) continue;
+            for (let i = 1; i < path.length; i++) if (!clearSegment(path[i-1], path[i], [rect])) crossings++;
+          }
+          candidates.push({ rect, score: Math.abs(offset) * 32 + Math.abs(t - 0.5) * 40 + crossings * 18 + (horizontal ? 0 : 12) - Math.min(length, 240) / 20 });
+        }
+      }
+    }
+    candidates.sort((a,b) => a.score-b.score);
+    let rect = candidates[0]?.rect;
+    // Exceptionally dense manual drawings: find the nearest unoccupied spot
+    // instead of stacking captions on top of one another.
+    if (!rect) {
+      const center = points[Math.floor(points.length / 2)];
+      const base = { x: center.x - w / 2, y: center.y - h / 2, w, h };
+      rect = base;
+      for (let row = 1; occupied.some(o => overlaps(inflate(rect,4),o)); row++) {
+        rect = { ...base, y: base.y - row * (h + 8) };
+      }
+    }
+    const label = { ...rect, lines, font };
+    labels.set(s.id, label);
+    occupied.push(inflate(rect, 4));
+  }
+  return labels;
 }
 
 /* ---------------------------------------------------------------- */
 /* Content bounds (used to auto-size the board)                      */
 /* ---------------------------------------------------------------- */
 
-export function contentBounds(shapes: DrawShape[]): { x: number; y: number; w: number; h: number } | null {
+export function contentBounds(shapes: DrawShape[], labels = edgeLabels(shapes)): { x: number; y: number; w: number; h: number } | null {
   let minX = Infinity; let minY = Infinity; let maxX = -Infinity; let maxY = -Infinity;
+  const boxes = shapes.map(s => s.kind === 'text' && (s.labelBg || s.id.startsWith('frame-title-'))
+    ? inflate(boundsOf(s), 6) : boundsOf(s));
+  boxes.push(...labels.values());
   for (const s of shapes) {
-    const b = boundsOf(s);
+    const title = boundaryTitleBounds(s);
+    if (title) boxes.push(title);
+  }
+  for (const b of boxes) {
     minX = Math.min(minX, b.x);
     minY = Math.min(minY, b.y);
     maxX = Math.max(maxX, b.x + b.w);
@@ -635,7 +746,7 @@ export function sanitizeShapes(input: unknown): DrawShape[] {
       fontSize: Math.max(6, numOr(o.fontSize, 13)),
       color: strOr(o.color, '#1e293b'),
       headerFill: o.headerFill ? strOr(o.headerFill, '') : null,
-      labelBg: boolOr(o.labelBg),
+      labelBg: kind === 'arrow' || boolOr(o.labelBg) || strOr(o.id, '').startsWith('frame-title-'),
     };
     if (s.kind === 'arrow' && !Array.isArray(o.bends)) {
       const dx = s.x2 - s.x1;
@@ -708,7 +819,7 @@ export function flattenArchModel(model: ArchModel): DrawShape[] {
     fill: ITEM_STYLE.fill, stroke: ITEM_STYLE.stroke, strokeWidth: 1.5, dashed: true,
     fontSize: 13, color: ITEM_STYLE.text, labelBg: false,
   });
-  flattenLabel(out, `frame-title-item`, item.x + 12, item.y + 26, model.item.name, 16, ITEM_STYLE.text, 'start');
+  flattenLabel(out, `frame-title-item`, item.x + 12, item.y + 26, model.item.name, 16, ITEM_STYLE.text, 'start', true);
 
   /* ---- boundaries (dashed rect + title) ---- */
   for (const b of result.boundaries) {
@@ -719,7 +830,7 @@ export function flattenArchModel(model: ArchModel): DrawShape[] {
       fill: BOUNDARY_STYLE.fill, stroke: BOUNDARY_STYLE.stroke, strokeWidth: 1.5, dashed: true,
       fontSize: 13, color: BOUNDARY_STYLE.text,
     });
-    flattenLabel(out, `frame-title-${b.id}`, b.x + 12, b.y + 15, b.name, 13, BOUNDARY_STYLE.text, 'start');
+    flattenLabel(out, `frame-title-${b.id}`, b.x + 12, b.y + 5, b.name, 13, BOUNDARY_STYLE.text, 'start', true);
   }
 
   /* ---- component boxes (solid rect + glued header name) ---- */

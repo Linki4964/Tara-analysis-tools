@@ -84,4 +84,7 @@ TOTAL = ET+EXP+KN+WO+EQ
 2. 每个维度评分+理由，理由限制在25字以内
 3. 五维分值范围：ET∈{{0,1,2,3,4,7}}, EXP∈[0,4], KN∈[0,3], WO∈[0,4], EQ∈[0,4]
 4. impactLevel取1-4（1=Minor, 2=Moderate, 3=Major, 4=Severe）
-5. 输出合法JSON"""
+5. 输出合法JSON，不要使用Markdown代码块或任何额外说明
+6. attackSteps数组中的每个步骤都必须使用英文双引号包裹，禁止输出裸文本数组项
+7. 字符串内部出现英文双引号时必须进行JSON转义
+"""

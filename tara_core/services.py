@@ -2,7 +2,7 @@ import re
 from uuid import uuid4
 
 from .json_utils import parse_json_from_llm
-from .llm import call_llm
+from .llm import call_llm, diagram_stream_enabled
 from .prompts.assets import build_asset_prompt
 from .prompts.attack_paths import build_attack_path_prompt
 from .prompts.diagram import (
@@ -13,7 +13,7 @@ from .prompts.diagram import (
     build_diagram_prompt,
     build_diagram_system_prompt,
 )
-from .prompts.item_definition import build_item_definition_prompts
+from .prompts.item_definition import build_item_definition_prompts, build_diagram_item_definition_prompts
 from .prompts.risk_treatment import build_risk_treatment_prompt
 from .prompts.structure_docx import build_structure_docx_prompts
 from .prompts.threats import build_threat_prompt
@@ -24,14 +24,20 @@ def bad_request(error: str, message: str):
     return {"success": False, "statusCode": 400, "error": error, "message": message}
 
 
-def extract_item_definition(payload):
+def extract_item_definition(payload, *, diagram_stream: bool = False, diagram_input: bool = False):
     extracted_text = (payload.get("extractedText") or "").strip()
     filename = payload.get("filename") or ""
     if len(extracted_text) < 20:
         return bad_request("Insufficient text.", "The extracted text is too short to identify Item Definitions.")
 
-    system_prompt, user_prompt = build_item_definition_prompts(extracted_text, filename)
-    result_text = call_llm(system_prompt, user_prompt, 0.2, 4096)
+    if diagram_input:
+        if len(extracted_text) > 30000:
+            return bad_request("Diagram description too long.", "画板资料超过单次解析范围，请先缩小范围或使用人工草稿。")
+        system_prompt, user_prompt = build_diagram_item_definition_prompts(extracted_text)
+    else:
+        system_prompt, user_prompt = build_item_definition_prompts(extracted_text, filename)
+    stream_options = {"stream": True, "stream_schema": "items"} if diagram_stream else {}
+    result_text = call_llm(system_prompt, user_prompt, 0.2, 4096, **stream_options)
     result = parse_json_from_llm(result_text)
     items = result.get("items")
     if not isinstance(items, list):
@@ -125,17 +131,11 @@ def extract_item_definition_from_diagram(payload):
         "dataFlows": flows,
     }
     import json
-    source_text = (
-        "请根据以下汽车网络安全架构图语义 JSON 识别 ISO/SAE 21434 相关项定义。"
-        "矩形表示硬件、软件、外部实体、资产或安全控件；虚线矩形表示信任边界；"
-        "箭头表示数据流。相关项应覆盖图中承担功能或交换数据的系统组件，并从连线名称推导功能，"
-        "不要把坐标、样式、信任边界本身或攻击者单独当作被评估相关项。\n\n"
-        + json.dumps(semantic_diagram, ensure_ascii=False, indent=2)
-    )
+    source_text = json.dumps(semantic_diagram, ensure_ascii=False, separators=(",", ":"))
     result = extract_item_definition({
         "extractedText": source_text,
         "filename": f"{semantic_diagram['diagramName']}.diagram.json",
-    })
+    }, diagram_stream=diagram_stream_enabled(), diagram_input=True)
     if isinstance(result, dict) and result.get("success") is not False:
         result["source"] = "architecture_diagram"
         result["diagramSummary"] = {
@@ -155,10 +155,16 @@ def generate_assets(payload):
         return bad_request("System Description is too short.", "Please provide at least 20 characters for meaningful analysis.")
 
     prompt = build_asset_prompt(project_name, system_description, optional_info)
+    # Classify ordinary asset requests as assets too, so an upstream 524 can
+    # switch the transport once without changing the prompt or scope.
+    stream_options = {"stream_schema": "assets"}
+    if payload.get("fromDiagram") is True and diagram_stream_enabled():
+        stream_options["stream"] = True
     result_text = call_llm(
         "你是一名汽车网络安全专家，专门从事TARA分析中的资产识别工作。你严格按照ISO/SAE 21434标准进行分析，输出必须是合法的JSON格式。",
         prompt,
         max_tokens=16384,
+        **stream_options,
     )
     result = parse_json_from_llm(result_text)
     assets = result.get("assets")
@@ -677,7 +683,7 @@ def generate_diagram(payload: dict) -> dict:
         return bad_request("Description is too short.", "请提供至少 5 个字的描述，便于 AI 理解系统组成。")
 
     prompt = build_diagram_prompt(project_name, description, current_model)
-    result_text = call_llm(build_diagram_system_prompt(), prompt, 0.3, 8192)
+    result_text = call_llm(build_diagram_system_prompt(), prompt, 0.3, 8192, stream=diagram_stream_enabled())
     result = parse_json_from_llm(result_text)
     model, warnings = normalize_arch_model(result, base=current_model, project_name=project_name)
     if not model["components"] and not model["services"]:
@@ -693,4 +699,26 @@ def generate_diagram(payload: dict) -> dict:
         "changes": changes,
         "warnings": warnings,
         "description": description,
+    }
+def generate_document_diagram(payload: dict) -> dict:
+    from .prompts.diagram import build_document_diagram_prompts
+
+    text = (payload.get("extractedText") or "").strip()
+    filename = payload.get("filename") or "document"
+    if len(text) < 5:
+        return bad_request("Insufficient document text.", "文档中缺少可识别的系统信息。")
+    system_prompt, user_prompt = build_document_diagram_prompts(filename, text)
+    result = parse_json_from_llm(call_llm(system_prompt, user_prompt, 0.2, 8192, stream=diagram_stream_enabled()))
+    model, warnings = normalize_arch_model(result, project_name=filename)
+    if not model["components"]:
+        return bad_request("No documented components.", "未识别到明确的系统部件，请上传包含相关项及功能描述的文档。")
+    return {
+        "success": True,
+        "plan": _clean(result.get("plan"), 600),
+        "summary": _clean(result.get("summary"), 600),
+        "model": model,
+        "counts": _counts(model),
+        "changes": {},
+        "warnings": warnings,
+        "source": {"filename": filename, "charCount": len(text)},
     }

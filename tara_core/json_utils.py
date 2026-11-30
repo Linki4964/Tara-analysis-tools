@@ -107,6 +107,9 @@ def _is_balanced(text: str, open_char: str, close_char: str) -> bool:
 
 def _fix_common_json_issues(text: str) -> str:
     """Apply aggressive fixes for common LLM JSON formatting issues."""
+    # Some models omit quotes around prose items in arrays, e.g.
+    # ``"attackSteps": [获取: 监听无线信道, 进入: 重放指令]``.
+    text = _quote_bare_array_strings(text)
     # Some models put literal double quotes in Chinese prose (for example in
     # an attack-step description) without escaping them.  A strict parser then
     # treats the quote as the end of the value and reports "Expecting ','" at
@@ -142,6 +145,101 @@ def _fix_common_json_issues(text: str) -> str:
     text = _repair_truncation(text)
 
     return text
+
+
+def _quote_bare_array_strings(text: str) -> str:
+    """Quote unquoted prose values inside JSON arrays.
+
+    This is deliberately structure-aware rather than regex-only, so commas in
+    objects are not mistaken for array separators. Valid strings, numbers,
+    booleans, nulls, nested arrays and nested objects are left unchanged.
+    """
+    output: list[str] = []
+    contexts: list[dict[str, object]] = []
+    in_string = False
+    escaped = False
+    index = 0
+    length = len(text)
+
+    while index < length:
+        char = text[index]
+        if in_string:
+            output.append(char)
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+            index += 1
+            continue
+
+        if char == '"':
+            in_string = True
+            output.append(char)
+            if contexts and contexts[-1]["kind"] == "array":
+                contexts[-1]["expecting"] = False
+            index += 1
+            continue
+
+        if char in "[{":
+            if contexts and contexts[-1]["kind"] == "array":
+                contexts[-1]["expecting"] = False
+            contexts.append({"kind": "array" if char == "[" else "object", "expecting": char == "["})
+            output.append(char)
+            index += 1
+            continue
+
+        if char in "]}":
+            if contexts:
+                contexts.pop()
+            output.append(char)
+            index += 1
+            continue
+
+        if char == ",":
+            output.append(char)
+            if contexts and contexts[-1]["kind"] == "array":
+                contexts[-1]["expecting"] = True
+            index += 1
+            continue
+
+        if char.isspace():
+            output.append(char)
+            index += 1
+            continue
+
+        in_array_value = bool(
+            contexts
+            and contexts[-1]["kind"] == "array"
+            and contexts[-1]["expecting"]
+        )
+        if in_array_value:
+            remainder = text[index:]
+            valid_scalar = re.match(r"(?:-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?|true|false|null)(?=\s*[,\]])", remainder)
+            if valid_scalar:
+                token = valid_scalar.group(0)
+                output.append(token)
+                contexts[-1]["expecting"] = False
+                index += len(token)
+                continue
+
+            # A non-JSON token at an array value position is prose. Consume
+            # until its array delimiter and encode it as a proper JSON string.
+            end = index
+            while end < length and text[end] not in ",]":
+                end += 1
+            raw_value = text[index:end].strip()
+            if raw_value:
+                output.append(json.dumps(raw_value, ensure_ascii=False))
+                contexts[-1]["expecting"] = False
+                index = end
+                continue
+
+        output.append(char)
+        index += 1
+
+    return "".join(output)
 
 
 def _escape_unescaped_quotes_in_string_values(text: str) -> str:

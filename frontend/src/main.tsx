@@ -10,6 +10,7 @@ import Knowledge from './pages/Knowledge';
 import Permissions from './pages/Permissions';
 import Projects from './pages/Projects';
 import Settings from './pages/Settings';
+import ApiConfigs from './pages/ApiConfigs';
 
 ReactDOM.createRoot(document.getElementById('root') as HTMLElement).render(
   <React.StrictMode>
@@ -26,6 +27,7 @@ ReactDOM.createRoot(document.getElementById('root') as HTMLElement).render(
           <Route path="/projects" element={<Projects />} />
           <Route path="/knowledge" element={<Knowledge />} />
           <Route path="/permissions" element={<Permissions />} />
+          <Route path="/api-configs" element={<ApiConfigs />} />
           <Route path="/settings" element={<Settings />} />
           <Route path="/history" element={<History />} />
           <Route path="*" element={<Navigate to="/home" replace />} />

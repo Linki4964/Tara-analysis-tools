@@ -210,6 +210,9 @@ export type ApiConfig = {
   model: string;
   base_url: string;
   apiKeyIsPlaceholder?: boolean;
+  hasStoredKey?: boolean;
+  name?: string | null;
+  source?: 'profile' | 'env';
 };
 
 export type ProviderSpec = {
@@ -229,12 +232,13 @@ export type SavedConfig = {
   base_url: string;
   api_key: string;
   apiKeyIsPlaceholder?: boolean;
+  hasStoredKey?: boolean;
   active: boolean;
 };
 
 export type ConfigsList = {
   success: boolean;
-  current: ApiConfig;
+  current: Partial<ApiConfig>;
   saved: SavedConfig[];
 };
 

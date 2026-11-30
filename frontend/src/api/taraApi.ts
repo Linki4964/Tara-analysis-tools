@@ -13,15 +13,26 @@ export interface GenerateDiagramResult {
   description?: string;
 }
 
+export interface ApiProfileInput {
+  provider: string;
+  api_key: string;
+  model?: string;
+  base_url?: string;
+  name?: string;
+  original_name?: string;
+  keep_key?: boolean;
+  use_env_key?: boolean;
+}
+
 export const taraApi = {
   health: () => get<Health>('/api/health'),
   // Provider catalog — the settings page renders its options from this so the
   // per-provider defaults live in one place (tara_core/providers.py).
   listProviders: () => get<{ success: boolean; providers: ProviderSpec[] }>('/api/providers'),
   getConfig: () => get<{ success: boolean; config: ApiConfig }>('/api/config'),
-  setConfig: (payload: { provider: string; api_key: string; model?: string; base_url?: string }) =>
-    post<{ success: boolean; provider: string; model: string | null; hasApiKey: boolean }>('/api/config', payload),
-  testConfig: (payload: { provider: string; api_key: string; model?: string; base_url?: string }) =>
+  setConfig: (payload: ApiProfileInput) =>
+    post<{ success: boolean; provider: string; model: string | null; hasApiKey: boolean; entry: SavedConfig }>('/api/config', payload),
+  testConfig: (payload: ApiProfileInput) =>
     post<{ success: boolean; provider: string; model: string; baseUrl: string; latencyMs: number }>('/api/config/test', payload),
   deleteConfig: () => del<{ success: boolean; provider: string; model: string | null; hasApiKey: boolean }>('/api/config'),
 
@@ -33,7 +44,7 @@ export const taraApi = {
       `/api/configs/${encodeURIComponent(name)}/activate`,
       {}
     ),
-  deleteSavedConfig: (name: string) => del<{ success: boolean }>(`/api/configs/${encodeURIComponent(name)}`),
+  deleteSavedConfig: (name: string) => del<{ success: boolean; provider: string; model: string | null; hasApiKey: boolean }>(`/api/configs/${encodeURIComponent(name)}`),
   uploadExtract: (file: File) => upload<UploadedDocument>('/api/upload-extract', file),
   structureDocx: (payload: { extractedText: string; extractedHtml?: string | null; filename?: string }) =>
     post<{ success: boolean; structuredJson: unknown; metadata: { filename: string; sourceType: string; originalLength: number } }>(
@@ -50,6 +61,8 @@ export const taraApi = {
       '/api/extract-diagram-item-definition',
       payload
     ),
+  generateDiagramFromDocument: (file: File) =>
+    upload<GenerateDiagramResult & { source: { filename: string; charCount: number } }>('/api/generate-diagram-from-document', file),
   generateDiagram: (payload: {
     projectName?: string;
     description: string;
@@ -58,8 +71,12 @@ export const taraApi = {
     runId?: string;
   }) =>
     post<GenerateDiagramResult>('/api/generate-diagram', payload),
-  generateAssets: (payload: { projectName: string; systemDescription: string; optionalInfo?: string; runId?: string }) =>
+  previewAssetInventory: (sourceText: string) =>
+    post<{ success: boolean; previewOnly: true; candidates: { name: string; category: string; description: string }[] }>('/api/preview-asset-inventory', {sourceText}),
+  generateAssets: (payload: { projectName: string; systemDescription: string; optionalInfo?: string; runId?: string; fromDiagram?: boolean; progressId?: string }) =>
     post<{ projectName: string; assets: Asset[] }>('/api/generate-assets', payload),
+  assetRequestStatus: (progressId: string) =>
+    get<{ success: true; phase: string; detail: string; elapsedSeconds: number; phaseSeconds: number }>(`/api/asset-request-status/${encodeURIComponent(progressId)}`),
   analyzeThreats: (payload: { projectName: string; systemDescription: string; assets: Asset[]; runId?: string }) =>
     post<{ projectName: string; threats: Threat[] }>('/api/analyze-threats', payload),
   generateAttackPaths: (payload: { projectName: string; systemDescription: string; assets: Asset[]; threats: Threat[]; runId?: string }) =>

@@ -4,7 +4,7 @@
  * 页面本身是一个自由矢量画板：右侧工具栏选图元（实线矩形 / 虚线矩形 /
  * 圆形 / 单向箭头 / 双向箭头 / 文字），直接在画布上按住拖拽绘制，之后可
  * 选中、拖动、改大小、双击编辑文字。所有内容（含底部 AI 生成图）都会变成
- * 普通可编辑的矢量对象，坐标由绘图者决定，不再做语义模型 + 自动排版。
+ * 普通可编辑的矢量对象；AI 草图使用语义布局，也可随时使用 ELK 整理。
  *
  * 保留的外围功能不变：顶部导航（返回 / 撤销重做 / 缩放 / 导出 / 下一步）、
  * 左侧运行记录、底部 AI 输入、localStorage 持久化（key `tara-arch:*`）。
@@ -19,7 +19,11 @@ import {
 } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
 import {
-  AlertTriangle,
+  ChevronLeft,
+  CircleHelp,
+  ClipboardList,
+  PanelRightClose,
+  PanelRightOpen,
   ArrowLeft,
   ArrowRight,
   Download,
@@ -28,6 +32,7 @@ import {
   Loader2,
   Menu,
   MessageSquare,
+  Paperclip,
   Minus,
   Plus,
   Redo2,
@@ -40,6 +45,9 @@ import {
 } from 'lucide-react';
 import DrawCanvas, { type ContextOpen } from '../diagram/canvas';
 import Toolbox from '../diagram/toolbox';
+import { matchAssetToShapes } from '../diagram/assetReview';
+import ItemRecognitionDrawer from '../components/ItemRecognitionDrawer';
+import type { ItemDefinition } from '../types/tara';
 import {
   contentBounds,
   flattenArchModel,
@@ -52,6 +60,20 @@ import { sanitizeModel } from '../diagram/types';
 import { exportJson, exportPngFile, exportSvgFile } from '../diagram/export';
 import { taraApi } from '../api/taraApi';
 import { arrangeWithElk } from '../diagram/elkLayout';
+import {
+  safeCanvasRect,
+  zoomCameraAt,
+  wheelZoomFactor,
+  MIN_CANVAS_ZOOM,
+  MAX_CANVAS_ZOOM,
+  type CanvasCamera,
+} from '../diagram/viewport';
+
+export interface DiagramAnalyzeResult {
+  items: ItemDefinition[];
+  systemDescription: string;
+}
+export type DiagramAnalyzeProgress = (kind: 'step' | 'ok', text: string) => void;
 
 export interface DiagramEmbedProps {
   runId?: string | null;
@@ -59,15 +81,24 @@ export interface DiagramEmbedProps {
   onStats?: (count: number) => void;
   onBack?: () => void;
   onEnsureRun?: (diagramName: string) => void | Promise<void>;
-  onAnalyze?: (diagram: DiagramDocument) => void | Promise<void>;
+  onAnalyze?: (diagram: DiagramDocument, report: DiagramAnalyzeProgress) => DiagramAnalyzeResult | Promise<DiagramAnalyzeResult>;
+  recognizedItems?: ItemDefinition[];
   onNext?: (diagram: DiagramDocument) => void | Promise<void>;
+  onOpenItemDraft?: (diagram: DiagramDocument) => void;
 }
 
 const DEFAULT_NAME = '系统架构画板';
 
 const CHIP_EXAMPLES = [
-  'TBOX 通过整车 CAN 总线连接 VCU 与中央网关；手机 APP 经 TSP 云端远程下发控制指令；攻击者可能经蓝牙或 OBD 进入，网关处有防火墙。',
-  '为网关增加入侵检测（IDS）服务，并把 OBD 诊断口划入独立信任边界。',
+  { label: '生成 TBOX-VCU 架构', prompt: 'TBOX 通过整车 CAN 总线连接 VCU 与中央网关；手机 APP 经 TSP 云端远程下发控制指令；攻击者可能经蓝牙或 OBD 进入，网关处有防火墙。' },
+  { label: '为网关添加 IDS 服务', prompt: '为网关增加入侵检测（IDS）服务，并把 OBD 诊断口划入独立信任边界。' },
+];
+
+const HELP_ITEMS = [
+  ['绘制与连线', '在右侧选择图元后，按住并拖拽绘制。选择箭头工具并点击矩形，拖动连接点到其他图元即可创建智能连线。'],
+  ['编辑画板', '选中图元可移动或调整大小；双击文字编辑，右键可剪切、复制、粘贴、删除及调整层级。'],
+  ['浏览画布', '鼠标中键拖动平移；在画布上按住 Ctrl 并滚动滚轮，以鼠标位置为中心缩放。也可使用顶部按钮或适应视图。'],
+  ['AI 辅助绘图', '在底部描述架构或上传文档，生成可编辑的草图；打开相关项识别侧边栏，点击 AI 解析生成相关项，再进入下一步。'],
 ];
 
 const SUGGEST = '描述整车系统构成，让 AI 画一版架构草图（可继续手动修改）…';
@@ -122,7 +153,7 @@ function loadStored(key: string): BoardDoc {
   }
 }
 
-function DiagramInner({ runId, notify, onStats, onBack, onEnsureRun, onAnalyze, onNext }: DiagramEmbedProps) {
+function DiagramInner({ runId, notify, onStats, onBack, onEnsureRun, onAnalyze, onNext, onOpenItemDraft, recognizedItems }: DiagramEmbedProps) {
   const keyRef = useRef(storageKey(runId));
   const [doc, setDoc] = useState<BoardDoc>(() => loadStored(keyRef.current));
   const docRef = useRef(doc);
@@ -133,17 +164,23 @@ function DiagramInner({ runId, notify, onStats, onBack, onEnsureRun, onAnalyze, 
 
   const [chatText, setChatText] = useState('');
   const [sending, setSending] = useState(false);
+  const [activeFile, setActiveFile] = useState<string | null>(null);
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const aiBusyRef = useRef(false);
   const [analyzingItems, setAnalyzingItems] = useState(false);
-  const [itemsReady, setItemsReady] = useState(false);
+  const [itemRecognitionOpen, setItemRecognitionOpen] = useState(false);
+  const [itemAnalysisError, setItemAnalysisError] = useState('');
+  const [localRecognizedItems, setLocalRecognizedItems] = useState<ItemDefinition[]>([]);
+  const [focusedItem, setFocusedItem] = useState<ItemDefinition | null>(null);
+  const itemResults = recognizedItems ?? localRecognizedItems;
   const [arranging, setArranging] = useState(false);
-  const [aiLog, setAiLog] = useState<LogLine[]>([
-    { kind: 'think', text: '无限矢量画板：画布没有大小限制，左侧日志/右侧工具/底部输入都悬浮在画布上。右侧选图元直接拖拽绘制；箭头工具点矩形会浮现四向连接点，拖向其它矩形即成智能连线。选中后右键可复制/删除/置顶置底；鼠标中键拖动平移，导航栏按钮调整缩放。也可在底部描述整车架构，让 AI 先画一版草图。' },
-  ]);
-  const [logOpen, setLogOpen] = useState(true);
+  const [aiLog, setAiLog] = useState<LogLine[]>([]);
+  const [logOpen, setLogOpen] = useState(false);
+  const [helpOpen, setHelpOpen] = useState(false);
   const [panelOpen, setPanelOpen] = useState(true);
   const [opsOpen, setOpsOpen] = useState(false);
-  const [zoom, setZoom] = useState(0.85);
-  const [pan, setPan] = useState({ x: 0, y: 0 });
+  const [camera, setCamera] = useState<CanvasCamera>({ zoom: 0.85, pan: { x: 0, y: 0 } });
+  const { zoom, pan } = camera;
   const [tool, setTool] = useState<ToolId>('select');
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [toast, setToast] = useState('');
@@ -154,6 +191,14 @@ function DiagramInner({ runId, notify, onStats, onBack, onEnsureRun, onAnalyze, 
   const hostRef = useRef<HTMLDivElement | null>(null);
   const clipRef = useRef<DrawShape[]>([]);
   const logRef = useRef<HTMLDivElement>(null);
+  const navbarRef = useRef<HTMLElement>(null);
+  const logPanelRef = useRef<HTMLElement>(null);
+  const logButtonRef = useRef<HTMLButtonElement>(null);
+  const toolboxRef = useRef<HTMLElement>(null);
+  const chatWrapRef = useRef<HTMLDivElement>(null);
+  const chatInputRef = useRef<HTMLInputElement>(null);
+  const helpButtonRef = useRef<HTMLButtonElement>(null);
+  const helpCloseRef = useRef<HTMLButtonElement>(null);
   const persistTimer = useRef<number | null>(null);
   const toastTimer = useRef<number | null>(null);
   const creatingRunRef = useRef(false);
@@ -162,6 +207,8 @@ function DiagramInner({ runId, notify, onStats, onBack, onEnsureRun, onAnalyze, 
   const hasContent = nonText > 0;
   const empty = shapes.length === 0;
   const view = useMemo(() => resolveConnectors(shapes), [shapes]);
+  const reviewHighlightIds = useMemo(() => matchAssetToShapes(itemRecognitionOpen && focusedItem
+    ? { assetName: focusedItem.itemName, assetType: '' } : null, view), [itemRecognitionOpen, focusedItem, view]);
   // Selected ids in drawing order (keeps z-order ops predictable) + quick count.
   const selectedShapes = useMemo(() => {
     const set = new Set(selectedIds);
@@ -236,10 +283,11 @@ function DiagramInner({ runId, notify, onStats, onBack, onEnsureRun, onAnalyze, 
   const commitShapes = useCallback(
     (next: DrawShape[], opts?: { record?: boolean }) => {
       const record = opts?.record !== false;
-      if (JSON.stringify(next) === JSON.stringify(shapes)) return;
+      const current = docRef.current.shapes;
+      if (JSON.stringify(next) === JSON.stringify(current)) return;
       if (record) {
         setPast((p) => {
-          const arr = [...p, shapes];
+          const arr = [...p, current];
           return arr.length > 50 ? arr.slice(arr.length - 50) : arr;
         });
         setFuture([]);
@@ -299,7 +347,7 @@ function DiagramInner({ runId, notify, onStats, onBack, onEnsureRun, onAnalyze, 
       const nid = factory(prefixFor(s.kind));
       if (s.kind === 'arrow') {
         // pasted lines become freehand so they don't bind to the original shapes
-        return { ...s, id: nid, ca: null, cb: null, caSide: null, cbSide: null, x1: s.x1 + off, y1: s.y1 + off, x2: s.x2 + off, y2: s.y2 + off };
+        return { ...s, id: nid, ca: null, cb: null, caSide: null, cbSide: null, bends: (s.bends ?? []).map(p => ({ x: p.x + off, y: p.y + off })), x1: s.x1 + off, y1: s.y1 + off, x2: s.x2 + off, y2: s.y2 + off };
       }
       return { ...s, id: nid, x: s.x + off, y: s.y + off };
     });
@@ -341,7 +389,7 @@ function DiagramInner({ runId, notify, onStats, onBack, onEnsureRun, onAnalyze, 
     st.classList.add('panning');
     const move = (ev: PointerEvent) => {
       ev.preventDefault();
-      setPan({ x: start.px + (ev.clientX - start.x), y: start.py + (ev.clientY - start.y) });
+      setCamera(c => ({ ...c, pan: { x: start.px + (ev.clientX - start.x), y: start.py + (ev.clientY - start.y) } }));
     };
     const end = () => {
       st.classList.remove('panning');
@@ -403,9 +451,11 @@ function DiagramInner({ runId, notify, onStats, onBack, onEnsureRun, onAnalyze, 
   /* ---------- AI：按描述绘制一版草图（转成可编辑对象） ---------- */
   const handleChatSend = useCallback(async () => {
     const desc = chatText.trim();
-    if (!desc || sending) return;
+    if (!desc || sending || aiBusyRef.current || analyzingItems || arranging) return;
+    aiBusyRef.current = true;
     setSending(true);
     const wasEmpty = empty;
+    setLogOpen(true);
     logLine('step', `AI 按描述绘制架构草图… ${desc.slice(0, 60)}`);
     try {
       const res = await taraApi.generateDiagram({
@@ -424,80 +474,178 @@ function DiagramInner({ runId, notify, onStats, onBack, onEnsureRun, onAnalyze, 
       commitShapes(nextShapes);
       setSelectedIds([]);
       setChatText('');
-      setSending(false);
       showToast(nextShapes.length ? 'AI 草图已生成，可手动修改' : '模型为空，请补充描述');
-      requestAnimationFrame(() => fitView());
+      requestAnimationFrame(() => fitView(nextShapes));
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       logLine('err', `生成失败：${msg}`);
       showToast('AI 生成失败，请稍后重试');
+    } finally {
+      aiBusyRef.current = false;
       setSending(false);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [chatText, sending, empty, runId, commitShapes]);
+  }, [chatText, sending, analyzingItems, arranging, empty, runId, commitShapes]);
 
   /* ---------- view / zoom (camera) ---------- */
-  const clampZ = (z: number) => Math.max(0.1, Math.min(3, z));
 
-  /** zoom to `nextZoom`, keeping the model point under the viewport centre fixed. */
-  const zoomAtCenter = useCallback(
-    (nextZoom: number) => {
-      const st = stageRef.current;
-      if (!st) return;
-      const nz = clampZ(nextZoom);
-      const cx = st.clientWidth / 2;
-      const cy = st.clientHeight / 2;
-      setPan((p) => ({ x: cx - ((cx - p.x) / zoom) * nz, y: cy - ((cy - p.y) / zoom) * nz }));
-      setZoom(nz);
-    },
-    [zoom]
-  );
+  /** Largest unobstructed central viewing rectangle in stage coordinates. */
+  const safeViewport = useCallback(() => {
+    const st = stageRef.current;
+    if (!st) return null;
+    const full = st.getBoundingClientRect();
+    const box = (el: HTMLElement | null) => {
+      if (!el) return undefined;
+      const r = el.getBoundingClientRect();
+      return { x: r.left-full.left, y: r.top-full.top, w: r.width, h: r.height };
+    };
+    return safeCanvasRect(full.width, full.height, {
+      navbar: box(navbarRef.current),
+      chat: box(chatWrapRef.current),
+      log: box(logPanelRef.current ?? logButtonRef.current),
+      toolbox: box(toolboxRef.current),
+    });
+  }, []);
 
-  const zoomBy = (factor: number) => zoomAtCenter(zoom * factor);
+  /** Ctrl+wheel belongs to the canvas, not browser page zoom.
+   * A native non-passive listener is required for preventDefault to work.
+   * The atomic camera update preserves the pointer anchor even when React
+   * batches several high-frequency wheel events together.
+   */
+  useEffect(() => {
+    const stage = stageRef.current;
+    if (!stage) return;
+    const onWheel = (event: WheelEvent) => {
+      if (!event.ctrlKey) return;
+      event.preventDefault();
+      const rect = stage.getBoundingClientRect();
+      const anchor = { x: event.clientX - rect.left, y: event.clientY - rect.top };
+      const factor = wheelZoomFactor(event.deltaY, event.deltaMode, rect.height);
+      setCamera(current => zoomCameraAt(current, current.zoom * factor, anchor));
+    };
+    stage.addEventListener('wheel', onWheel, { passive: false });
+    return () => stage.removeEventListener('wheel', onWheel);
+  }, []);
 
-  /** centre the drawing (or, when empty, the model origin) in the viewport. */
-  const fitView = useCallback(() => {
+  /** Zoom toolbar actions retain the point at the unobstructed center. */
+  const zoomAtCenter = useCallback((nextZoom: number, relative = false) => {
     const st = stageRef.current;
     if (!st) return;
-    const W = st.clientWidth;
-    const H = st.clientHeight;
-    if (W <= 0 || H <= 0) return;
-    const b = contentBounds(shapes);
+    const safe = safeViewport();
+    const anchor = {
+      x: safe ? safe.x + safe.w / 2 : st.clientWidth / 2,
+      y: safe ? safe.y + safe.h / 2 : st.clientHeight / 2,
+    };
+    setCamera(current => zoomCameraAt(current, relative ? current.zoom * nextZoom : nextZoom, anchor));
+  }, [safeViewport]);
+
+  const zoomBy = (factor: number) => zoomAtCenter(factor, true);
+
+  /** Centre all visible geometry (including edge captions) in the safe area. */
+  const fitView = useCallback((targetShapes = docRef.current.shapes) => {
+    const safe = safeViewport();
+    if (!safe) return;
+    const cx = safe.x + safe.w / 2;
+    const cy = safe.y + safe.h / 2;
+    const b = contentBounds(resolveConnectors(targetShapes));
     if (!b) {
-      setZoom(clampZ(0.9));
-      setPan({ x: W / 2, y: H / 2 });
+      setCamera({ zoom: 0.9, pan: { x: cx, y: cy } });
       return;
     }
-    const m = 56;
-    if (W <= m * 2 || H <= m * 2) return;
-    const z = clampZ(Math.min((W - m * 2) / b.w, (H - m * 2) / b.h, 1.4));
-    setZoom(z);
-    setPan({ x: W / 2 - (b.x + b.w / 2) * z, y: H / 2 - (b.y + b.h / 2) * z });
-  }, [shapes]);
+    const margin = Math.min(24, safe.w / 8, safe.h / 8);
+    const z = Math.max(MIN_CANVAS_ZOOM, Math.min((safe.w - margin * 2) / Math.max(b.w, 1), (safe.h - margin * 2) / Math.max(b.h, 1), 1.4));
+    setCamera({ zoom: z, pan: { x: cx - (b.x + b.w / 2) * z, y: cy - (b.y + b.h / 2) * z } });
+  }, [safeViewport]);
+
+  const handleDocumentUpload = async (file: File) => {
+    if (aiBusyRef.current || analyzingItems || arranging) return;
+    if (!/\.(docx|pdf|xlsx|csv|txt|md|json)$/i.test(file.name)) {
+      showToast('不支持此文件格式');
+      return;
+    }
+    if (file.size > 20 * 1024 * 1024) {
+      showToast('文件大小不能超过 20 MB');
+      return;
+    }
+    aiBusyRef.current = true;
+    setSending(true);
+    setActiveFile(file.name);
+    setLogOpen(true);
+    logLine('step', `正在读取文档并让 AI 识别相关项与结构… ${file.name}`);
+    try {
+      const res = await taraApi.generateDiagramFromDocument(file);
+      const model = sanitizeModel(res.model);
+      if (!model.components.length) throw new Error('未识别到有效组件');
+      const nextShapes = flattenArchModel(model);
+      if (!nextShapes.length) throw new Error('未能生成有效图形');
+      logLine('ok', `文档解析完成：${res.source.charCount.toLocaleString()} 字符；识别到相关项「${model.item.name}」、${res.counts.components} 个部件、${res.counts.services} 个功能/服务和 ${res.counts.flows} 条数据流。`);
+      if (res.summary) logLine('ok', res.summary);
+      for (const warning of res.warnings ?? []) logLine('think', `提示：${warning}`);
+      if (docRef.current.shapes.length) logLine('think', '原画布可通过撤销恢复。');
+      commitShapes(nextShapes);
+      setSelectedIds([]);
+      showToast('文档架构草图已生成，可手动编辑');
+      requestAnimationFrame(() => fitView(nextShapes));
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      logLine('err', `文档绘图失败：${message}`);
+      showToast(`文档绘图失败：${message}`);
+    } finally {
+      aiBusyRef.current = false;
+      setSending(false);
+      setActiveFile(null);
+    }
+  };
 
   const handleAutoLayout = useCallback(async () => {
-    if (arranging || shapes.length < 2) return;
+    if (arranging || sending || shapes.length < 2) return;
     setArranging(true);
     try {
       const arranged = await arrangeWithElk(shapes);
       commitShapes(arranged);
       setSelectedIds([]);
       showToast('已使用 ELK 优化画板布局');
-      window.setTimeout(() => fitView(), 40);
+      window.setTimeout(() => fitView(arranged), 40);
     } catch (error) {
       showToast(`自动布局失败：${error instanceof Error ? error.message : String(error)}`);
     } finally {
       setArranging(false);
     }
-  }, [arranging, shapes, commitShapes, fitView, showToast]);
+  }, [arranging, sending, shapes, commitShapes, fitView, showToast]);
 
-  /* Fit persisted content once on mount. Do not watch `empty`: doing so makes
-     the camera jump and visually centres the first manually-created shape. */
+  /* Fit on initial load and when overlay visibility changes, not on ordinary
+     drawing gestures. Let the floating panels settle before measuring them. */
   useEffect(() => {
-    const t = window.setTimeout(() => fitView(), 40);
+    const t = window.setTimeout(() => fitView(), 220);
     return () => window.clearTimeout(t);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [fitView, logOpen, panelOpen, runId]);
+
+  useEffect(() => {
+    const stage = stageRef.current;
+    if (!stage || typeof ResizeObserver === 'undefined') return;
+    let previous = { w: stage.clientWidth, h: stage.clientHeight };
+    const observer = new ResizeObserver(() => {
+      const next = { w: stage.clientWidth, h: stage.clientHeight };
+      if (previous.w === next.w && previous.h === next.h) return;
+      previous = next;
+      fitView();
+    });
+    observer.observe(stage);
+    return () => observer.disconnect();
+  }, [fitView]);
+
+  useEffect(() => {
+    if (!helpOpen) return;
+    helpCloseRef.current?.focus();
+    const close = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setHelpOpen(false);
+        helpButtonRef.current?.focus();
+      }
+    };
+    window.addEventListener('keydown', close);
+    return () => window.removeEventListener('keydown', close);
+  }, [helpOpen]);
 
   /* ---------- export ---------- */
   const baseName = doc.name || 'architecture';
@@ -533,24 +681,25 @@ function DiagramInner({ runId, notify, onStats, onBack, onEnsureRun, onAnalyze, 
   };
 
   const handleAnalyzeItems = useCallback(async () => {
-    if (!onAnalyze || analyzingItems || !hasContent) return;
+    if (!onAnalyze || analyzingItems || sending || arranging || !hasContent) return;
     setAnalyzingItems(true);
+    setItemAnalysisError('');
     setLogOpen(true);
     logLine('step', '正在将架构图 JSON 交给 AI 解析相关项与功能…');
     try {
-      // Resolve attached connector endpoints before serializing so the backend
-      // receives the latest endpoint-to-endpoint topology.
-      await onAnalyze({ name: doc.name, shapes: resolveConnectors(shapes) });
-      setItemsReady(true);
-      logLine('ok', '相关项定义已生成，请审核后进入下一步。');
+      const result = await onAnalyze({ name: doc.name, shapes: resolveConnectors(shapes) }, logLine);
+      if (!Array.isArray(result.items) || !result.items.length) throw new Error('AI 未返回有效相关项。');
+      setLocalRecognizedItems(result.items);
+      logLine('ok', '相关项定义已生成，可在侧边栏查看并进入下一步。');
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
+      setItemAnalysisError(message);
       logLine('err', `相关项解析失败：${message}`);
       showToast(`AI 解析失败：${message}`);
     } finally {
       setAnalyzingItems(false);
     }
-  }, [onAnalyze, analyzingItems, hasContent, doc.name, shapes, logLine, showToast]);
+  }, [onAnalyze, analyzingItems, sending, arranging, hasContent, doc.name, shapes, logLine, showToast]);
 
   const handleNext = useCallback(async () => {
     if (!onNext || analyzingItems) return;
@@ -568,6 +717,7 @@ function DiagramInner({ runId, notify, onStats, onBack, onEnsureRun, onAnalyze, 
   const toggleOps = () => setOpsOpen((v) => !v);
 
   return (
+    <div className="diagram-recognition-workspace">
     <div className="diagram-canvas">
       {/* ------------------- infinite canvas stage (panels float above) ------------------- */}
       <div className="arch-stage" ref={stageRef} onPointerDown={onStagePointerDown}>
@@ -578,6 +728,7 @@ function DiagramInner({ runId, notify, onStats, onBack, onEnsureRun, onAnalyze, 
             zoom={zoom}
             pan={pan}
             selectedIds={selectedIds}
+            reviewHighlightIds={reviewHighlightIds}
             onSelect={setSelectedIds}
             onCommit={(next) => commitShapes(next)}
             contentRef={svgRef}
@@ -621,7 +772,7 @@ function DiagramInner({ runId, notify, onStats, onBack, onEnsureRun, onAnalyze, 
       </div>
 
       {/* ------------------------ navbar ------------------------ */}
-      <header className="diagram-navbar">
+      <header className="diagram-navbar" ref={navbarRef}>
         <div className="diagram-navbar-left">
           <div className="diagram-navbar-menu">
             <button type="button" className="diagram-navbar-iconbtn" onClick={toggleOps} title="菜单">
@@ -667,32 +818,55 @@ function DiagramInner({ runId, notify, onStats, onBack, onEnsureRun, onAnalyze, 
           <button type="button" className="diagram-navbar-iconbtn" title="重做 (Ctrl+Shift+Z)" onClick={redo} disabled={!canRedo}>
             <Redo2 size={17} />
           </button>
-          <button type="button" className="diagram-navbar-iconbtn" title="缩小" onClick={() => zoomBy(0.85)} disabled={zoom <= 0.1}>
+          <button type="button" className="diagram-navbar-iconbtn" title="缩小（Ctrl + 滚轮向下）" onClick={() => zoomBy(0.85)} disabled={zoom <= MIN_CANVAS_ZOOM}>
             <Minus size={16} />
           </button>
-          <button type="button" className="diagram-navbar-iconbtn" title="放大" onClick={() => zoomBy(1.18)} disabled={zoom >= 3}>
+          <button type="button" className="diagram-navbar-iconbtn" title="放大（Ctrl + 滚轮向上）" onClick={() => zoomBy(1.18)} disabled={zoom >= MAX_CANVAS_ZOOM}>
             <Plus size={16} />
           </button>
           <button type="button" className="diagram-navbar-iconbtn" title="100%" onClick={() => zoomAtCenter(1)}>
             <span className="arch-navzoom-pct">{Math.round(zoom * 100)}%</span>
           </button>
-          <button type="button" className="diagram-navbar-iconbtn" title="使用 ELK 自动整理布局" onClick={() => void handleAutoLayout()} disabled={arranging || shapes.length < 2}>
+          <button type="button" className="diagram-navbar-iconbtn" title="使用 ELK 自动整理布局" onClick={() => void handleAutoLayout()} disabled={arranging || sending || shapes.length < 2}>
             {arranging ? <Loader2 size={16} className="diagram-chat-spin" /> : <LayoutGrid size={16} />}
           </button>
           <button type="button" className="diagram-navbar-iconbtn" title="适应视图" onClick={() => fitView()}>
             <Scan size={16} />
           </button>
-          <button type="button" className="diagram-navbar-pill" onClick={() => setPanelOpen((v) => !v)}>
-            {panelOpen ? '收起' : '工具栏'}
+          <button type="button" className="diagram-navbar-iconbtn" onClick={() => setPanelOpen(v => !v)}
+            title={panelOpen ? '收起侧边面板' : '展开侧边面板'} aria-label={panelOpen ? '收起侧边面板' : '展开侧边面板'}
+            aria-controls="diagram-toolbox" aria-expanded={panelOpen}>
+            {panelOpen ? <PanelRightClose size={17} /> : <PanelRightOpen size={17} />}
           </button>
+          <div className="diagram-help">
+            <button ref={helpButtonRef} type="button" className="diagram-navbar-iconbtn" title="帮助" aria-label="帮助"
+              aria-expanded={helpOpen} aria-controls="diagram-help-popover" onClick={() => setHelpOpen(v => !v)}>
+              <CircleHelp size={17} />
+            </button>
+            {helpOpen && (
+              <>
+                <div className="diagram-menu-backdrop" onClick={() => setHelpOpen(false)} />
+                <section id="diagram-help-popover" className="diagram-help-popover" role="dialog" aria-label="画板使用帮助">
+                  <div className="diagram-help-head"><strong>画板使用帮助</strong>
+                    <button ref={helpCloseRef} type="button" className="diagram-agentlog-close" aria-label="关闭帮助" onClick={() => { setHelpOpen(false); helpButtonRef.current?.focus(); }}><X size={16} /></button>
+                  </div>
+                  {HELP_ITEMS.map(([title, detail]) => <div key={title} className="diagram-help-item"><strong>{title}</strong><p>{detail}</p></div>)}
+                </section>
+              </>
+            )}
+          </div>
           {onAnalyze && (
-            <button type="button" className="diagram-navbar-next" onClick={() => void handleAnalyzeItems()} disabled={!hasContent || analyzingItems} title={hasContent ? 'AI 解析架构图并生成相关项定义' : '请先在画布上绘制架构图形'}>
-              {analyzingItems ? <Loader2 size={16} className="diagram-chat-spin" /> : <ArrowRight size={16} />}
-              {analyzingItems ? 'AI 解析中…' : 'AI 解析'}
+            <button type="button"
+              className={`diagram-navbar-next diagram-review-entry diagram-review-entry--${analyzingItems ? 'loading' : itemAnalysisError ? 'error' : itemResults.length ? 'confirmed' : 'none'}`}
+              aria-expanded={itemRecognitionOpen} aria-controls="item-recognition-drawer"
+              title={itemRecognitionOpen ? '收起相关项识别' : '打开相关项识别'}
+              onClick={() => setItemRecognitionOpen(open => !open)}>
+              {analyzingItems ? <Loader2 size={15} className="diagram-chat-spin" /> : <ClipboardList size={15} />}
+              <span>相关项识别{itemResults.length ? ` (${itemResults.length})` : ''}</span>
             </button>
           )}
           {onNext && (
-            <button type="button" className="diagram-navbar-next" onClick={() => void handleNext()} disabled={analyzingItems} title="进入相关项定义">
+            <button type="button" className="diagram-navbar-next" onClick={() => void handleNext()} disabled={analyzingItems || sending} title="进入相关项定义">
               <ArrowRight size={16} /> 进入相关项
             </button>
           )}
@@ -701,19 +875,15 @@ function DiagramInner({ runId, notify, onStats, onBack, onEnsureRun, onAnalyze, 
 
       {/* --------------------- agent log (left) --------------------- */}
       {logOpen ? (
-        <aside className="diagram-agentlog" style={{ top: 68, left: 12 }}>
-          <div className="diagram-agentlog-head" onDoubleClick={() => setLogOpen(false)} title="双击折叠">
-            <div className="diagram-agentlog-dots">
-              <i className="diagram-agentlog-dot-light diagram-agentlog-dot-light--red" />
-              <i className="diagram-agentlog-dot-light diagram-agentlog-dot-light--yellow" />
-              <i className="diagram-agentlog-dot-light diagram-agentlog-dot-light--green" />
-            </div>
-            <span style={{ fontSize: 12, fontWeight: 800, color: 'var(--text-secondary)' }}>运行记录</span>
-            <button type="button" className="diagram-agentlog-close" title="折叠" onClick={() => setLogOpen(false)}>
-              <X size={14} />
+        <aside className="diagram-agentlog" ref={logPanelRef} id="diagram-run-log" aria-label="运行记录">
+          <div className="diagram-agentlog-head">
+            <span className="diagram-agentlog-title"><MessageSquare size={15} /> 运行记录</span>
+            <button type="button" className="diagram-agentlog-close" title="折叠运行记录" aria-label="折叠运行记录" onClick={() => setLogOpen(false)}>
+              <ChevronLeft size={16} />
             </button>
           </div>
-          <div className="diagram-agentlog-body" ref={logRef}>
+          <div className="diagram-agentlog-body" ref={logRef} role="log" aria-live="polite">
+            {aiLog.length === 0 && <div className="diagram-agentlog-empty">暂无运行记录</div>}
             {aiLog.map((line, i) => (
               <div className={`diagram-agentlog-line diagram-agentlog-line--${line.kind}`} key={i}>
                 <span className="diagram-agentlog-dot">{line.kind === 'err' ? '✕' : line.kind === 'think' ? '✦' : '●'}</span>
@@ -721,20 +891,26 @@ function DiagramInner({ runId, notify, onStats, onBack, onEnsureRun, onAnalyze, 
               </div>
             ))}
           </div>
-          <button type="button" className="diagram-agentlog-foot" onClick={() => setLogOpen(false)}>
-            <AlertTriangle size={14} />
-            <span>运行记录（双击标题折叠）</span>
-          </button>
+          {(onAnalyze || onOpenItemDraft) && (
+            <div className="diagram-agentlog-actions">
+              {onAnalyze && <button className="diagram-chat-chip diagram-review-log-entry" type="button" onClick={() => setItemRecognitionOpen(open => !open)}>
+                {itemRecognitionOpen ? '收起相关项识别' : '打开相关项识别'}
+              </button>}
+              {onOpenItemDraft && <button className="diagram-chat-chip" type="button" disabled={analyzingItems || sending || !hasContent}
+                title="仅摘录画板已有文字，不调用 AI，也不自动确认结果"
+                onClick={() => onOpenItemDraft({ name: doc.name, shapes })}>本地整理人工草稿</button>}
+            </div>
+          )}
         </aside>
       ) : (
-        <button type="button" className="diagram-agentlog-reopen" title="显示运行记录" onClick={() => setLogOpen(true)}>
-          <MessageSquare size={15} />
+        <button ref={logButtonRef} type="button" className="diagram-agentlog-reopen" title="显示运行记录" aria-label="显示运行记录" aria-expanded={false} onClick={() => setLogOpen(true)}>
+          {sending || analyzingItems ? <Loader2 size={15} className="diagram-chat-spin" /> : <MessageSquare size={15} />}
         </button>
       )}
 
       {/* ------------------- right toolbox ------------------- */}
       {panelOpen && (
-        <aside className="diagram-panel arch-panel arch-panel--tools">
+        <aside className="diagram-panel arch-panel arch-panel--tools" id="diagram-toolbox" ref={toolboxRef}>
           <div className="diagram-panel-head">
             <span className="diagram-panel-title">绘图工具</span>
             <button type="button" className="diagram-agentlog-close" title="收起面板" onClick={() => setPanelOpen(false)}>
@@ -748,17 +924,48 @@ function DiagramInner({ runId, notify, onStats, onBack, onEnsureRun, onAnalyze, 
       )}
 
       {/* ------------------------ chat ------------------------ */}
-      <div className="diagram-chat-wrap" style={{ bottom: 16 }}>
+      <div className="diagram-chat-wrap" ref={chatWrapRef} style={{ bottom: 16 }}>
+        {activeFile && (
+          <div className="diagram-upload-status" role="status">
+            <Loader2 size={14} className="diagram-chat-spin" />
+            <span>{activeFile}</span>
+            <small>正在解析并生成架构图…</small>
+          </div>
+        )}
         <div className="diagram-chat-chips">
-          {CHIP_EXAMPLES.map((chip) => (
-            <button key={chip.slice(0, 8)} type="button" className="diagram-chat-chip" onClick={() => setChatText(chip)}>
-              {chip.length > 22 ? `${chip.slice(0, 22)}…` : chip}
+          {CHIP_EXAMPLES.map(chip => (
+            <button key={chip.label} type="button" className="diagram-chat-chip" disabled={sending}
+              title={chip.prompt} onClick={() => { setChatText(chip.prompt); chatInputRef.current?.focus(); }}>
+              {chip.label}
             </button>
           ))}
         </div>
         <div className="diagram-chat">
+          <input
+            ref={fileInputRef}
+            type="file"
+            accept=".docx,.pdf,.xlsx,.csv,.txt,.md,.json"
+            hidden
+            onChange={(event) => {
+              const file = event.currentTarget.files?.[0];
+              event.currentTarget.value = '';
+              if (file) void handleDocumentUpload(file);
+            }}
+          />
+          <button
+            type="button"
+            className="diagram-chat-upload"
+            disabled={sending || analyzingItems || arranging}
+            onClick={() => fileInputRef.current?.click()}
+            title="上传文档自动绘图（DOCX / PDF / XLSX / CSV / TXT / MD / JSON，20 MB）；文字将发送到当前 AI 服务"
+            aria-label="上传文档并生成架构图"
+          >
+            <Paperclip size={17} />
+            <span>上传文档</span>
+          </button>
           <MessageSquare size={16} className="diagram-chat-icon" />
           <input
+            ref={chatInputRef}
             className="diagram-chat-input"
             placeholder={SUGGEST}
             value={chatText}
@@ -771,7 +978,7 @@ function DiagramInner({ runId, notify, onStats, onBack, onEnsureRun, onAnalyze, 
             }}
             disabled={sending}
           />
-          <button type="button" className="diagram-chat-send" disabled={sending || !chatText.trim()} onClick={() => void handleChatSend()} title="让 AI 绘制架构草图">
+          <button type="button" className="diagram-chat-send" disabled={sending || analyzingItems || arranging || !chatText.trim()} onClick={() => void handleChatSend()} title="让 AI 绘制架构草图">
             {sending ? <Loader2 size={16} className="diagram-chat-spin" /> : <Send size={16} />}
           </button>
         </div>
@@ -779,6 +986,12 @@ function DiagramInner({ runId, notify, onStats, onBack, onEnsureRun, onAnalyze, 
 
       {/* ------------------------ toast ------------------------ */}
       {!notify && toast && <div className="toast toast--visible">{toast}</div>}
+    </div>
+    {onAnalyze && itemRecognitionOpen && <ItemRecognitionDrawer
+      items={itemResults} analyzing={analyzingItems} canAnalyze={hasContent && !sending && !arranging}
+      error={itemAnalysisError} matchCount={focusedItem ? reviewHighlightIds.length : null}
+      onAnalyze={() => void handleAnalyzeItems()} onClose={() => setItemRecognitionOpen(false)} onHighlight={setFocusedItem}
+    />}
     </div>
   );
 }
@@ -797,7 +1010,8 @@ export default function Diagram() {
       diagram,
       runId,
     });
-    if (!result.success) throw new Error('AI 未能生成相关项定义');
+    if (!result.success || !Array.isArray(result.items) || !result.items.length) throw new Error('AI 未能生成相关项定义');
+    return { items: result.items, systemDescription: result.systemDescription };
   }, [runId]);
   return (
     <div className="diagram-page">

@@ -16,7 +16,7 @@ import {
   Loader2,
   Map,
   Plus,
-  Settings,
+  KeyRound,
   Shield,
   ShieldCheck,
   Target,
@@ -25,9 +25,15 @@ import {
   X
 } from 'lucide-react';
 import { taraApi } from './api/taraApi';
-import { DiagramEmbed, type DiagramDocument } from './pages/Diagram';
+import { DiagramEmbed, type DiagramDocument, type DiagramAnalyzeProgress, type DiagramAnalyzeResult } from './pages/Diagram';
+import AssetReviewDrawer, { type AssetReviewStatus } from './components/AssetReviewDrawer';
+import DefensiveReviewPanel from './components/DefensiveReviewPanel';
+import { buildLocalItemDraft } from './diagram/localItemDraft';
 import type { ApiProvider, Asset, AttackPath, Health, ItemDefinition, RiskTreatment, Threat, UploadedDocument } from './types/tara';
 import './styles.css';
+
+const EMPTY_ITEM_DEFINITIONS: ItemDefinition[] = [];
+const ignoreAssetHighlight = () => {};
 
 type Step = 0 | 1 | 2 | 3 | 4 | 5;
 type JsonKey = 'assets' | 'threats' | 'attackPaths' | 'riskTreatments';
@@ -77,9 +83,11 @@ export default function App() {
   const [projectName, setProjectName] = useState('');
   const [document, setDocument] = useState<UploadedDocument | null>(null);
   const [manualItemDefinition, setManualItemDefinition] = useState('');
+  const [localItemDraft, setLocalItemDraft] = useState<string | null>(null);
   const [structuredDocxJson, setStructuredDocxJson] = useState<unknown>(null);
   const [itemDefinition, setItemDefinition] = useState('');
   const [items, setItems] = useState<ItemDefinition[]>([]);
+  const [diagramItemSource, setDiagramItemSource] = useState(false);
 
   const [systemDescription, setSystemDescription] = useState('');
   const [optionalInfo, setOptionalInfo] = useState('');
@@ -87,6 +95,14 @@ export default function App() {
   const [assets, setAssets] = useState<Asset[]>([]);
   const [pendingAssets, setPendingAssets] = useState<Asset[]>([]);
   const [showAssetReview, setShowAssetReview] = useState(false);
+  const [assetReviewStatus, setAssetReviewStatus] = useState<AssetReviewStatus | null>(null);
+  const [assetReviewStage, setAssetReviewStage] = useState<'none' | 'draft' | 'confirmed'>('none');
+  const reviewState = assetReviewStatus?.kind ?? assetReviewStage;
+
+  const [inventoryScope, setInventoryScope] = useState('0');
+  const [inventoryPreview, setInventoryPreview] = useState<{
+    scope: string; candidates: { name: string; category: string; description: string }[];
+  } | null>(null);
   const [threats, setThreats] = useState<Threat[]>([]);
   const [attackPaths, setAttackPaths] = useState<AttackPath[]>([]);
   const [riskTreatments, setRiskTreatments] = useState<RiskTreatment[]>([]);
@@ -116,12 +132,41 @@ export default function App() {
     return () => window.clearTimeout(timer);
   }, [toast]);
 
+  const assetProgressId = assetReviewStatus?.kind === 'loading' ? assetReviewStatus.progressId : null;
+  useEffect(() => {
+    if (!assetProgressId) return;
+    const start = Date.now();
+    let active = true;
+    let polling = false;
+    const refresh = async () => {
+      if (!active) return;
+      setAssetReviewStatus(current => current?.kind === 'loading' && current.progressId === assetProgressId
+        ? { ...current, elapsedSeconds: Math.floor((Date.now() - start) / 1000) } : current);
+      if (polling) return;
+      polling = true;
+      try {
+        const status = await taraApi.assetRequestStatus(assetProgressId);
+        if (active) setAssetReviewStatus(current => current?.kind === 'loading' && current.progressId === assetProgressId
+          ? { ...current, detail: status.detail || current.detail } : current);
+      } catch {
+        // Older servers/multiple workers may not share the ephemeral status.
+        // The elapsed timer remains available without pretending the task completed.
+      } finally {
+        polling = false;
+      }
+    };
+    void refresh();
+    const timer = window.setInterval(() => void refresh(), 1200);
+    return () => { active = false; window.clearInterval(timer); };
+  }, [assetProgressId]);
+
   // Load a run from history when navigated with loadRunId
   useEffect(() => {
     const state = location.state as { loadRunId?: string; startAt?: number; diagramItemResult?: { items?: ItemDefinition[]; systemDescription?: string } } | null;
     if (!state?.loadRunId && state?.diagramItemResult) {
       const result = state.diagramItemResult;
       setItems(result.items || []);
+      setDiagramItemSource(true);
       setItemDefinition(result.systemDescription || '');
       setSystemDescription(result.systemDescription || '');
       setCurrentStep(clampStep(state.startAt ?? 1));
@@ -152,10 +197,15 @@ export default function App() {
             setItemDefinition(data.systemDescription as string);
           }
           if (data.items) setItems(data.items as ItemDefinition[]);
+          setDiagramItemSource(data.source === "architecture_diagram");
         }
         if (step.step_number === 2) {
           if (data.projectName) setProjectName(data.projectName as string);
-          if (data.assets) setAssets(data.assets as Asset[]);
+          if (Array.isArray(data.assets)) {
+            setAssets(data.assets as Asset[]);
+            setPendingAssets(data.assets as Asset[]);
+            setAssetReviewStage('draft');
+          }
         }
         if (step.step_number === 3 && data.threats) setThreats(data.threats as Threat[]);
         if (step.step_number === 4 && data.attackPaths) setAttackPaths(data.attackPaths as AttackPath[]);
@@ -229,9 +279,11 @@ export default function App() {
   }
 
   async function handleDeleteConfig(name: string) {
+    if (!window.confirm(`确定删除 API 配置「${name}」？`)) return;
     setError('');
     try {
-      await taraApi.deleteSavedConfig(name);
+      const result = await taraApi.deleteSavedConfig(name);
+      setHealth({ status: 'ok', provider: result.provider, model: result.model, hasApiKey: result.hasApiKey });
       setToast(`已删除: ${name}`);
       loadSavedConfigs();
     } catch (err) {
@@ -322,36 +374,72 @@ export default function App() {
         setItemDefinition(data.systemDescription);
         setSystemDescription(data.systemDescription);
         setItems(data.items || []);
+        setInventoryPreview(null);
+        setInventoryScope("0");
+        setDiagramItemSource(false);
         setCurrentStep(2);
         void persistAfterStep(1, 'item_definition');
       }
     );
   }
 
-  async function handleDiagramItemExtraction(diagram: DiagramDocument) {
+  async function requestDiagramAssets(
+    name: string, description: string, runId: string | null | undefined, report: DiagramAnalyzeProgress,
+  ): Promise<void> {
+    setBusy('AI 正在根据架构图识别资产...');
+    const progressId = typeof crypto.randomUUID === 'function'
+      ? crypto.randomUUID()
+      : Array.from(crypto.getRandomValues(new Uint8Array(16))).map((byte, i) => ([4,6,8,10].includes(i) ? '-' : '') + byte.toString(16).padStart(2, '0')).join('');
+    setAssetReviewStatus({ kind: 'loading', progressId, detail: '正在提交资产请求，等待后端进度…', elapsedSeconds: 0 });
+    setShowAssetReview(true);
+    report('step', '正在识别资产，已打开审核面板显示实时进度…');
+    try {
+      const assetData = await taraApi.generateAssets({
+        projectName: name,
+        systemDescription: description,
+        optionalInfo,
+        runId: runId || undefined,
+        fromDiagram: true,
+        progressId,
+      });
+      if (!Array.isArray(assetData.assets)) throw new Error("后端未返回有效的资产数组。");
+      setPendingAssets(assetData.assets);
+      setAssetReviewStage("draft");
+      setAssetReviewStatus(null);
+      setShowAssetReview(true);
+      setToast(`已识别 ${assetData.assets?.length ?? 0} 个资产，请在右下角审核确认。`);
+      report('ok', `已识别 ${assetData.assets?.length ?? 0} 个资产，等待审核。`);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : '资产识别失败';
+      setError(`资产识别未完成（相关项已生成）：${message}`);
+      setAssetReviewStatus({ kind: "error", detail: message });
+      setShowAssetReview(true);
+    }
+  }
+
+  async function handleDiagramItemExtraction(diagram: DiagramDocument, report: DiagramAnalyzeProgress): Promise<DiagramAnalyzeResult> {
     setBusy('AI 正在解析架构图并生成相关项定义...');
     setError('');
     try {
-      const runId = await ensureRun(projectName || diagram.name);
+      const name = projectName || diagram.name;
+      const runId = await ensureRun(name);
       const data = await taraApi.extractDiagramItems({
-        projectName: projectName || diagram.name,
+        projectName: name,
         diagram,
         runId: runId || undefined,
       });
+      if (!data.success || !Array.isArray(data.items) || !data.items.length || typeof data.systemDescription !== 'string' || !data.systemDescription.trim()) {
+        throw new Error('AI 未返回有效的相关项定义。');
+      }
       setItemDefinition(data.systemDescription);
       setSystemDescription(data.systemDescription);
-      setItems(data.items || []);
+      setItems(data.items);
+      setInventoryPreview(null);
+      setInventoryScope("0");
       setManualItemDefinition(data.systemDescription);
-      setBusy('AI 正在根据架构图识别资产...');
-      const assetData = await taraApi.generateAssets({
-        projectName: projectName || diagram.name,
-        systemDescription: data.systemDescription,
-        optionalInfo,
-        runId: runId || undefined,
-      });
-      setPendingAssets(assetData.assets || []);
-      setShowAssetReview(true);
-      setToast(`已识别 ${assetData.assets?.length ?? 0} 个资产，请在右下角审核确认。`);
+      setDiagramItemSource(true);
+      report('ok', `已解析 ${data.items.length} 个相关项，相关项定义已保留。`);
+      return { items: data.items, systemDescription: data.systemDescription };
     } catch (err) {
       const message = err instanceof Error ? err.message : '架构图 AI 解析失败';
       setError(message);
@@ -359,6 +447,13 @@ export default function App() {
     } finally {
       setBusy('');
     }
+  }
+
+  function openLocalItemDraft(diagram: DiagramDocument) {
+    setLocalItemDraft(buildLocalItemDraft(diagram.name, diagram.shapes));
+    setError('');
+    setShowAssetReview(false);
+    setCurrentStep(1);
   }
 
   function useManualInput() {
@@ -370,6 +465,9 @@ export default function App() {
     setItemDefinition(text);
     setSystemDescription(text);
     setItems([]);
+    setInventoryPreview(null);
+    setInventoryScope("0");
+    setDiagramItemSource(false);
     setCurrentStep(2);
   }
 
@@ -378,31 +476,63 @@ export default function App() {
       setError('系统描述至少需要 20 个字符。');
       return;
     }
+    if (diagramItemSource) {
+      void run('正在分析系统并识别资产...', async () => {
+        const runId = await ensureRun(projectName);
+        return requestDiagramAssets(projectName, systemDescription, runId, () => undefined);
+      }, () => undefined);
+      return;
+    }
     run(
       '正在分析系统并识别资产...',
       async () => {
         const runId = await ensureRun(projectName);
-        return taraApi.generateAssets({ projectName, systemDescription, optionalInfo, runId: runId || undefined });
+        return taraApi.generateAssets({ projectName, systemDescription, optionalInfo, runId: runId || undefined, fromDiagram: diagramItemSource });
       },
       (data) => {
         setPendingAssets(data.assets || []);
+        setAssetReviewStage("draft");
+        setAssetReviewStatus(null);
         setShowAssetReview(true);
         setToast('AI 资产识别完成，请先审核确认。');
       }
     );
   }
 
+  function handlePreviewInventory() {
+    const item = inventoryScope === 'all' ? undefined : items[Number(inventoryScope)];
+    const scope = item?.itemName ?? '系统描述';
+    const source = item
+      ? [item.itemName, item.description, ...(item.functions || []).map(fn => `${fn.functionName}：${fn.description || ''}`)].filter(Boolean).join('\n')
+      : systemDescription.trim();
+    if (!source.trim() || source.length > 6000) {
+      setError('请选择一个较小的相关项（预览范围最多 6000 个字符）。');
+      return;
+    }
+    run(
+      '正在生成轻量资产候选预览...',
+      () => taraApi.previewAssetInventory(source),
+      data => {
+        setInventoryPreview({ scope, candidates: data.candidates });
+        setToast(`已生成 ${data.candidates.length} 个待核对候选项，未改变正式资产结果。`);
+      },
+    );
+  }
+
   function updatePendingAsset(index: number, field: keyof Asset, value: string) {
+    setAssetReviewStage("draft");
     setPendingAssets((current) => current.map((asset, assetIndex) => (
       assetIndex === index ? { ...asset, [field]: value } : asset
     )));
   }
 
   function removePendingAsset(index: number) {
+    setAssetReviewStage("draft");
     setPendingAssets((current) => current.filter((_, assetIndex) => assetIndex !== index));
   }
 
   function addPendingAsset() {
+    setAssetReviewStage("draft");
     setPendingAssets((current) => [...current, {
       assetId: `AS_MAN_${String(current.length + 1).padStart(3, '0')}`,
       assetName: '新资产',
@@ -420,6 +550,7 @@ export default function App() {
       return;
     }
     setAssets(pendingAssets);
+    setAssetReviewStage("confirmed");
     setShowAssetReview(false);
     void persistAfterStep(2, 'assets');
     setToast(`已确认 ${pendingAssets.length} 个资产，可进入下一步。`);
@@ -638,7 +769,7 @@ export default function App() {
                   <div className="key-switcher-menu-header">已保存的 API Keys</div>
 
                   {savedConfigs.length === 0 && (
-                    <div className="key-switcher-empty">暂无已保存的 Key — 在设置中保存当前配置</div>
+                    <div className="key-switcher-empty">暂无已保存的配置 — 前往 API 配置添加</div>
                   )}
 
                   {savedConfigs.map((cfg) => (
@@ -700,8 +831,8 @@ export default function App() {
             )}
           </div>
 
-          <button className="btn-settings" type="button" onClick={() => navigate('/settings')} title="API 设置">
-            <Settings size={18} />
+          <button className="btn-settings" type="button" onClick={() => navigate('/api-configs')} title="API 配置">
+            <KeyRound size={18} />
           </button>
         </div>
       </header>
@@ -747,6 +878,7 @@ export default function App() {
         </div>
       )}
 
+      <div className={`workspace-body ${currentStep === 2 && showAssetReview ? "workspace-body--review" : ""}`}>
       <main className="main-container">
         {currentStep === 0 && (
           currentRunId === null && resolvingRun ? (
@@ -763,6 +895,8 @@ export default function App() {
                 onBack={() => navigate('/projects')}
                 onEnsureRun={async (diagramName) => { await ensureRun(projectName || diagramName); }}
                 onAnalyze={handleDiagramItemExtraction}
+                recognizedItems={diagramItemSource ? items : EMPTY_ITEM_DEFINITIONS}
+                onOpenItemDraft={openLocalItemDraft}
                 onNext={() => setCurrentStep(1)}
               />
             </div>
@@ -808,6 +942,20 @@ export default function App() {
                   )}
                 </Field>
                 <BusyBlock busy={busy} match={['正在从文档中提取文本...', 'AI 正在结构化文档内容...', 'AI 正在识别 Item Definition...']} />
+                {localItemDraft !== null && (
+                  <div className="inventory-preview-panel">
+                    <div className="inventory-preview-heading">画板文字草稿 · 待人工核对</div>
+                    <p className="inventory-preview-note">仅摘录现有图元文字，不是正式相关项结果；不会覆盖已解析的相关项。</p>
+                    <textarea className="form-textarea" rows={6} readOnly value={localItemDraft} aria-label="画板人工草稿" />
+                    <div className="asset-review-actions">
+                      <button className="btn-export btn-export--secondary" type="button" onClick={() => setLocalItemDraft(null)}>关闭草稿</button>
+                      <button className="btn-export" type="button" onClick={() => {
+                        if (manualItemDefinition.trim() && !window.confirm('将草稿填入手动输入框？原输入内容将被替换，已识别结果不受影响。')) return;
+                        setManualItemDefinition(localItemDraft); setLocalItemDraft(null);
+                      }}>填入手动输入</button>
+                    </div>
+                  </div>
+                )}
                 <Field label="手动输入（可选）">
                   <textarea
                     className="form-textarea"
@@ -847,13 +995,37 @@ export default function App() {
                 <button className="btn-generate" type="button" onClick={handleGenerateAssets} disabled={Boolean(busy)}>
                   <Activity size={20} /> AI 解析资产
                 </button>
+                <div className="inventory-preview-panel">
+                  <div className="inventory-preview-heading">网关响应不完整？可先预览小范围清单</div>
+                  <div className="inventory-preview-note">仅摘录资料中的名称、类别和用途；不会生成损害场景，不计为正式资产识别结果。</div>
+                  <Field label="本次预览范围">
+                    <select className="form-input" value={items.length ? inventoryScope : 'all'} onChange={event => setInventoryScope(event.target.value)} disabled={Boolean(busy)}>
+                      {items.map((item, index) => <option key={`${item.itemId}-${index}`} value={String(index)}>{item.itemName}</option>)}
+                      <option value="all">当前系统描述</option>
+                    </select>
+                  </Field>
+                  <button className="btn-generate btn-generate--secondary" type="button" onClick={handlePreviewInventory} disabled={Boolean(busy) || (!items.length && !systemDescription.trim())}>
+                    <FileSearch size={18} /> 预览轻量资产清单
+                  </button>
+                  {inventoryPreview && (
+                    <div className="inventory-preview-results" role="region" aria-label="资产候选预览">
+                      <strong>{inventoryPreview.scope} · {inventoryPreview.candidates.length} 项候选</strong>
+                      {inventoryPreview.candidates.length === 0 && <p>该范围内未摘录到明确候选项。</p>}
+                      {inventoryPreview.candidates.map((candidate, index) => (
+                        <div className="inventory-preview-item" key={index}>
+                          <strong>{candidate.name}</strong><span>{candidate.category}</span><p>{candidate.description}</p>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
                 <button className="btn-generate btn-generate--secondary" type="button" onClick={() => setCurrentStep(3)} disabled={Boolean(busy) || assets.length === 0}>
                   <ChevronRight size={20} /> 进入威胁分析
                 </button>
                 <button className="btn-generate btn-generate--secondary" type="button" onClick={handleRunFullAnalysis} disabled={Boolean(busy)}>
                   <ShieldCheck size={20} /> 一键完整分析
                 </button>
-                {pendingAssets.length > 0 && !showAssetReview && <button className="btn-link" type="button" onClick={() => setShowAssetReview(true)}>继续审核 AI 识别结果（{pendingAssets.length}）</button>}
+                {reviewState !== "none" && !showAssetReview && <button className="btn-link" type="button" onClick={() => setShowAssetReview(true)}>{assetReviewStage === "confirmed" && !assetReviewStatus ? "查看已确认资产" : "打开资产审核"}（{pendingAssets.length}）</button>}
                 <BusyBlock busy={busy} match={['正在分析系统并识别资产...']} />
               </>
             }
@@ -880,6 +1052,7 @@ export default function App() {
                   <ShieldCheck size={20} /> 一键重新完整分析
                 </button>
                 <BusyBlock busy={busy} match={['正在分析威胁和损害场景...']} />
+                <DefensiveReviewPanel assets={assets} busy={Boolean(busy)} />
               </>
             }
             right={<ThreatResults threats={threats} onExport={exportJson} onCopy={copyJson} />}
@@ -931,7 +1104,13 @@ export default function App() {
         )}
       </main>
 
-      {showAssetReview && <AssetReviewPopover assets={pendingAssets} onClose={() => setShowAssetReview(false)} onAdd={addPendingAsset} onRemove={removePendingAsset} onChange={updatePendingAsset} onConfirm={confirmAssets} />}
+      {currentStep === 2 && showAssetReview && (
+        <AssetReviewDrawer assets={pendingAssets} status={assetReviewStatus}
+          confirmed={assetReviewStage === 'confirmed'} canvasLink={false} matchCount={null}
+          onHighlight={ignoreAssetHighlight} onClose={() => setShowAssetReview(false)}
+          onAdd={addPendingAsset} onRemove={removePendingAsset} onChange={updatePendingAsset} onConfirm={confirmAssets} />
+      )}
+      </div>
 
       {showExportModal && (
         <div className="modal">
@@ -958,41 +1137,6 @@ export default function App() {
 
       {toast && <div className="toast toast--visible">{toast}</div>}
     </div>
-  );
-}
-
-function AssetReviewPopover({ assets, onClose, onAdd, onRemove, onChange, onConfirm }: {
-  assets: Asset[];
-  onClose: () => void;
-  onAdd: () => void;
-  onRemove: (index: number) => void;
-  onChange: (index: number, field: keyof Asset, value: string) => void;
-  onConfirm: () => void;
-}) {
-  return (
-    <aside className="asset-review-popover" aria-label="AI 资产审核">
-      <div className="asset-review-header">
-        <div><strong>审核 AI 识别资产</strong><span>确认后将用于后续威胁分析</span></div>
-        <button className="asset-review-close" type="button" onClick={onClose} aria-label="暂时关闭审核"><X size={18} /></button>
-      </div>
-      <div className="asset-review-list">
-        {assets.map((asset, index) => (
-          <section className="asset-review-item" key={`${asset.assetId}-${index}`}>
-            <div className="asset-review-item-head"><span>资产 {index + 1}</span><button className="asset-review-remove" type="button" onClick={() => onRemove(index)}>删除</button></div>
-            <input className="form-input" aria-label={`资产 ${index + 1} 名称`} value={asset.assetName} onChange={(event) => onChange(index, 'assetName', event.target.value)} placeholder="资产名称" />
-            <div className="asset-review-row">
-              <input className="form-input" aria-label={`资产 ${index + 1} 编号`} value={asset.assetId} onChange={(event) => onChange(index, 'assetId', event.target.value)} placeholder="资产编号" />
-              <input className="form-input" aria-label={`资产 ${index + 1} 类型`} value={asset.assetType} onChange={(event) => onChange(index, 'assetType', event.target.value)} placeholder="资产类型" />
-            </div>
-            <textarea className="form-textarea form-textarea--small" rows={2} value={asset.description} onChange={(event) => onChange(index, 'description', event.target.value)} placeholder="资产说明" />
-          </section>
-        ))}
-      </div>
-      <div className="asset-review-actions">
-        <button className="btn-export btn-export--secondary" type="button" onClick={onAdd}><Plus size={16} /> 手动新增</button>
-        <button className="btn-export" type="button" onClick={onConfirm} disabled={assets.length === 0}><Check size={16} /> 确认资产</button>
-      </div>
-    </aside>
   );
 }
 

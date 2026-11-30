@@ -35,6 +35,10 @@ import {
   FONT_FAMILY,
   arrowPolylinePoints,
   contentBounds,
+  edgeLabels,
+  boundaryTitleBounds,
+  type EdgeLabel,
+  textWidth,
   handlesOf,
   hitsShape,
   makeArrowShape,
@@ -107,18 +111,19 @@ function roundedOrthogonalPath(points: Array<{ x: number; y: number }>, radius =
   return `${path} L ${last.x} ${last.y}`;
 }
 
-function arrowLabelPoint(points: Array<{ x: number; y: number }>): { x: number; y: number; anchor: 'start' | 'middle' } {
-  let best = { a: points[0], b: points[points.length - 1], length: 0 };
-  for (let index = 0; index < points.length - 1; index++) {
-    const a = points[index];
-    const b = points[index + 1];
-    const length = Math.hypot(b.x - a.x, b.y - a.y);
-    if (length > best.length) best = { a, b, length };
-  }
-  const horizontal = Math.abs(best.b.x - best.a.x) >= Math.abs(best.b.y - best.a.y);
-  return horizontal
-    ? { x: (best.a.x + best.b.x) / 2, y: (best.a.y + best.b.y) / 2 - 7, anchor: 'middle' }
-    : { x: (best.a.x + best.b.x) / 2 + 7, y: (best.a.y + best.b.y) / 2 + 4, anchor: 'start' };
+/** Keep labels above every connector, including in the exported SVG. */
+function EdgeLabelGlyph({ s, label }: { s: DrawShape; label: EdgeLabel }) {
+  return (
+    <g data-edge-label={s.id}>
+      <rect x={label.x} y={label.y} width={label.w} height={label.h} rx={4} fill="#ffffff" />
+      <text x={label.x + label.w / 2} y={label.y + 2 + label.font}
+        textAnchor="middle" fontFamily={FONT_FAMILY} fontSize={label.font} fill={s.color || s.stroke}>
+        {label.lines.map((line, i) => (
+          <tspan key={i} x={label.x + label.w / 2} dy={i === 0 ? 0 : label.font * 1.25}>{line}</tspan>
+        ))}
+      </text>
+    </g>
+  );
 }
 
 function ShapeGlyph({ s }: { s: DrawShape }) {
@@ -129,6 +134,10 @@ function ShapeGlyph({ s }: { s: DrawShape }) {
   if (s.kind === 'text') {
     const lines = text.split('\n');
     return (
+      <g>
+      {(s.labelBg || s.id.startsWith('frame-title-')) && (
+        <rect x={x - 6} y={y - 2} width={Math.max(w, textWidth(text, s.fontSize)) + 12} height={h + 4} rx={4} fill="#ffffff" />
+      )}
       <text x={x} y={y} fontFamily={FONT_FAMILY} fontSize={s.fontSize} fill={s.color}>
         {lines.map((line, i) => (
           <tspan key={i} x={x} dy={i === 0 ? s.fontSize * 0.9 : s.fontSize * 1.25}>
@@ -136,6 +145,7 @@ function ShapeGlyph({ s }: { s: DrawShape }) {
           </tspan>
         ))}
       </text>
+      </g>
     );
   }
 
@@ -143,9 +153,8 @@ function ShapeGlyph({ s }: { s: DrawShape }) {
   if (s.kind === 'arrow') {
     const points = arrowPolylinePoints(s);
     const path = roundedOrthogonalPath(points);
-    const beforeEnd = points[Math.max(0, points.length - 2)];
-    const afterStart = points[Math.min(1, points.length - 1)];
-    const label = arrowLabelPoint(points);
+    const beforeEnd = points[Math.max(0, points.length - 2)] ?? { x: s.x1, y: s.y1 };
+    const afterStart = points[Math.min(1, points.length - 1)] ?? { x: s.x2, y: s.y2 };
     return (
       <g>
         {/* white casing keeps the arrow readable over busy backgrounds */}
@@ -154,22 +163,6 @@ function ShapeGlyph({ s }: { s: DrawShape }) {
         <polygon points={arrowHeadPts(s.x2, s.y2, s.x2 - beforeEnd.x, s.y2 - beforeEnd.y)} fill={s.stroke} />
         {s.arrowDir === 'double' && (
           <polygon points={arrowHeadPts(s.x1, s.y1, s.x1 - afterStart.x, s.y1 - afterStart.y)} fill={s.stroke} />
-        )}
-        {text && (
-          <text
-            x={label.x}
-            y={label.y}
-            textAnchor={label.anchor}
-            fontFamily={FONT_FAMILY}
-            fontSize={s.fontSize || 12}
-            fill={s.color || s.stroke}
-            stroke="#ffffff"
-            strokeWidth={5}
-            strokeLinejoin="round"
-            paintOrder="stroke"
-          >
-            {text}
-          </text>
         )}
       </g>
     );
@@ -205,7 +198,21 @@ function ShapeGlyph({ s }: { s: DrawShape }) {
             </text>
           </>
         )}
-        {!s.headerFill && text && (() => {
+        {dashed && !s.headerFill && text && (() => {
+          const title = boundaryTitleBounds(s)!;
+          return (
+            <g>
+              <rect x={title.x} y={title.y} width={title.w} height={title.h} rx={4} fill="#ffffff" />
+              <text x={title.x + 6} y={title.y + 2 + s.fontSize} fontFamily={FONT_FAMILY}
+                fontSize={s.fontSize} fill={s.color}>
+                {text.split('\n').map((line, i) => (
+                  <tspan key={i} x={title.x + 6} dy={i === 0 ? 0 : s.fontSize * 1.25}>{line}</tspan>
+                ))}
+              </text>
+            </g>
+          );
+        })()}
+        {!dashed && !s.headerFill && text && (() => {
           const lines = text.split('\n');
           const lineHeight = (s.fontSize || 13) * 1.25;
           const firstY = y + h / 2 - ((lines.length - 1) * lineHeight) / 2;
@@ -260,6 +267,8 @@ export interface DrawCanvasProps {
   pan?: { x: number; y: number };
   /** currently selected ids (order preserved; may hold several after a marquee) */
   selectedIds: string[];
+  /** Non-editable, temporary asset-review highlight; never exported. */
+  reviewHighlightIds?: string[];
   onSelect: (ids: string[]) => void;
   /** report a finished change; parent records exactly one history step */
   onCommit: (next: DrawShape[]) => void;
@@ -310,6 +319,7 @@ export default function DrawCanvas({
   zoom,
   pan,
   selectedIds,
+  reviewHighlightIds,
   onSelect,
   onCommit,
   contentRef,
@@ -387,7 +397,14 @@ export default function DrawCanvas({
 
   const selectShapeAt = (px: number, py: number): DrawShape | null => {
     const arr = workRef.current;
+    const labelRects = edgeLabels(arr);
     for (let i = arr.length - 1; i >= 0; i--) {
+      const label = labelRects.get(arr[i].id);
+      if (label && px >= label.x && px <= label.x + label.w && py >= label.y && py <= label.y + label.h) return arr[i];
+    }
+    for (let i = arr.length - 1; i >= 0; i--) {
+      const title = boundaryTitleBounds(arr[i]);
+      if (title && px >= title.x && px <= title.x + title.w && py >= title.y && py <= title.y + title.h) return arr[i];
       if (hitsShape(arr[i], px, py, 5 / zoom)) return arr[i];
     }
     return null;
@@ -742,12 +759,13 @@ export default function DrawCanvas({
     // editing is single-object: make the double-clicked object the sole selection
     if (selectedIds.length !== 1 || selectedIds[0] !== hit.id) onSelect([hit.id]);
     const r = rectOf(hit);
-    const arrowLabel = hit.kind === 'arrow' ? arrowLabelPoint(arrowPolylinePoints(hit)) : null;
-    const bodyBox = (hit.kind === 'rect' || hit.kind === 'dashedRect') && !hit.headerFill;
+    const arrowLabel = hit.kind === 'arrow' ? edgeLabels(workRef.current).get(hit.id) : null;
+    const bodyBox = hit.kind === 'rect' && !hit.dashed && !hit.headerFill;
+    const boundaryBox = hit.kind === 'dashedRect' || hit.dashed;
     setEditing({
       id: hit.id,
-      px: arrowLabel?.x ?? r.x,
-      py: arrowLabel?.y ?? (bodyBox
+      px: arrowLabel?.x ?? (boundaryBox ? r.x + 8 : r.x),
+      py: arrowLabel?.y ?? (boundaryBox ? r.y : bodyBox
         ? r.y + r.h / 2 - (hit.fontSize || 13) * 0.7
         : hit.kind === 'rect' ? r.y + HDR_H / 2 - (hit.fontSize || 13) * 0.7 : r.y),
       fontSize: hit.fontSize || 13,
@@ -797,7 +815,12 @@ export default function DrawCanvas({
 
   // Export frame: the shapes' real bounds (maybe negative) plus a little air,
   // independent of the current camera.
-  const eb = contentBounds(work);
+  const reviewHighlighted = useMemo(() => {
+    const ids = new Set(reviewHighlightIds ?? []);
+    return work.filter(s => ids.has(s.id));
+  }, [reviewHighlightIds, work]);
+  const labels = useMemo(() => edgeLabels(work), [work]);
+  const eb = useMemo(() => contentBounds(work, labels), [work, labels]);
   const PAD = 40;
   const ex = eb ? { x: eb.x - PAD, y: eb.y - PAD, w: eb.w + PAD * 2, h: eb.h + PAD * 2 } : { x: 0, y: 0, w: 1200, h: 800 };
   const vw = Math.max(1, Math.round(viewSize.w));
@@ -817,9 +840,14 @@ export default function DrawCanvas({
         style={{ position: 'absolute', width: 0, height: 0, pointerEvents: 'none' }}
       >
         <rect x={ex.x} y={ex.y} width={ex.w} height={ex.h} fill="#ffffff" />
-        {work.map((s) => (
+        {work.filter(s => !(s.kind === 'text' && s.id.startsWith('frame-title-'))).map((s) => (
           <ShapeGlyph key={s.id} s={s} />
         ))}
+        {work.filter(s => s.kind === 'text' && s.id.startsWith('frame-title-')).map(s => <ShapeGlyph key={s.id} s={s} />)}
+        {work.map(s => {
+          const label = labels.get(s.id);
+          return label ? <EdgeLabelGlyph key={s.id} s={s} label={label} /> : null;
+        })}
       </svg>
 
       {/* interaction overlay: covers the whole viewport; the camera group maps model → screen */}
@@ -849,9 +877,37 @@ export default function DrawCanvas({
         }}
       >
         <g transform={`translate(${cam.x}, ${cam.y}) scale(${zoom})`}>
-        {work.map((s) => (
+        {work.filter(s => !(s.kind === 'text' && s.id.startsWith('frame-title-'))).map((s) => (
           <ShapeGlyph key={s.id} s={s} />
         ))}
+        {work.filter(s => s.kind === 'text' && s.id.startsWith('frame-title-')).map(s => <ShapeGlyph key={s.id} s={s} />)}
+        {/* Review focus is separate from editing selection and export. */}
+        <g pointerEvents="none" aria-hidden="true">
+          {reviewHighlighted.map(s => {
+            const color = '#f59e0b';
+            if (s.kind === 'arrow') {
+              return <g key={s.id} data-review-highlight={s.id}>
+                <path d={roundedOrthogonalPath(arrowPolylinePoints(s))} fill="none" stroke={color} strokeWidth={s.strokeWidth + 4}
+                  strokeLinecap="round" strokeLinejoin="round" opacity={0.65} />
+
+              </g>;
+            }
+            const r = rectOf(s);
+            return <rect key={s.id} data-review-highlight={s.id} x={r.x - 4} y={r.y - 4} width={r.w + 8} height={r.h + 8}
+              rx={6} fill="none" stroke={color} strokeWidth={2.5} strokeDasharray="7 3" />;
+          })}
+        </g>
+        {work.map(s => {
+          const label = labels.get(s.id);
+          return label ? <EdgeLabelGlyph key={s.id} s={s} label={label} /> : null;
+        })}
+        <g pointerEvents="none" aria-hidden="true">
+          {reviewHighlighted.map(s => {
+            const label = labels.get(s.id);
+            return label ? <rect key={s.id} x={label.x - 2} y={label.y - 2} width={label.w + 4} height={label.h + 4}
+              rx={4} fill="none" stroke="#f59e0b" strokeWidth={2} /> : null;
+          })}
+        </g>
         {draft && (
           <ShapeGlyph
             s={{

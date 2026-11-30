@@ -69,7 +69,7 @@ check(L.components.length === fixture.components.length, 'every component placed
 check(L.services.length === fixture.services.length, 'every service anchored');
 check(L.flows.length === fixture.flows.length, 'every flow routed');
 
-const rects: Rect[] = L.components;
+const rects: ComponentBox[] = L.components;
 for (let i = 0; i < rects.length; i++) {
   const a = rects[i];
   check(a.x >= 0 && a.y >= 0 && a.x + a.w <= L.width + 0.5 && a.y + a.h <= L.height + 0.5, `comp ${a.id} inside canvas`);
@@ -89,9 +89,9 @@ for (const c of L.components) {
     itemRect.x <= c.x && itemRect.y <= c.y && itemRect.x + itemRect.w >= c.x + c.w - 0.5 && itemRect.y + itemRect.h >= c.y + c.h - 0.5;
   check(inside, `item frame contains internal comp ${c.id}`);
 }
-// externals must sit strictly below the item frame
+// externals are placed to the sides of the item frame
 for (const c of L.components.filter((c) => c.isExternal)) {
-  check(c.y >= itemRect.y + itemRect.h - 0.5, `external ${c.id} below item frame`);
+  check(c.x + c.w <= itemRect.x + 0.5 || c.x >= itemRect.x + itemRect.w - 0.5, `external ${c.id} outside item frame`);
 }
 // boundary frames enclose member bboxes (by name-to-id known mapping)
 const bBy: Record<string, Rect> = Object.fromEntries(L.boundaries.map((b) => [b.id, b]));

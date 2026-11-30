@@ -39,14 +39,14 @@ const NAME_FONT = 14;
 const SVC_FONT = 12;
 
 const MARGIN = 28; // blank border around the whole drawing
-const PAD = 26; // padding between item frame border and its content
+const PAD = 38; // padding between item frame border and its content
 const ITEM_TITLE_H = 36; // item title band height (inside the item frame, top)
-const GAP_X = 46; // horizontal gap between level columns
-const GAP_Y = 20; // vertical gap between stacked members/units
-const B_PAD = 16; // boundary padding around its member stack
+const GAP_X = 140; // horizontal gap between level columns
+const GAP_Y = 86; // vertical gap between stacked members/units
+const B_PAD = 30; // boundary padding around its member stack
 const B_HEADER_H = 24; // boundary title band height (inside the boundary frame)
-const EXT_GAP = 40; // vertical gap between item frame bottom and the external band
-const EXT_ROW_GAP = 30; // vertical gap between external rows
+const EXT_GAP = 150; // horizontal clearance between the item and external components
+const EXT_ROW_GAP = 86; // vertical gap between external rows
 
 const HEADER_H = 30; // component name band
 const BODY_PAD_X = 12;
@@ -255,7 +255,7 @@ export function layoutModel(model: ArchModel): LayoutResult {
   for (const c of model.components) {
     let u: LayoutUnit;
     if (c.isExternal) {
-      u = { key: `ext-${c.id}`, kind: 'external', name: c.name, members: [c.id] };
+      u = { key: `ext-${c.id}`, kind: 'external', name: c.name, members: [] };
       units.push(u);
     } else if (c.boundaryId && byBoundary.has(c.boundaryId)) {
       u = byBoundary.get(c.boundaryId)!;
@@ -317,7 +317,7 @@ export function layoutModel(model: ArchModel): LayoutResult {
         .filter((m): m is { id: string; comp: Component; size: { w: number; h: number } } => !!m.comp && !!m.size);
       if (u.kind === 'boundary' && !mem.length) {
         // empty boundary placeholder
-        const bw = 180;
+        const bw = Math.max(180, measureText(u.name, 13) + 32);
         const bh = B_HEADER_H + B_PAD * 2;
         boundaryFrames.push({ id: u.boundaryId ?? u.key, name: u.name, x: curX, y: yC, w: bw, h: bh });
         colW = Math.max(colW, bw);
@@ -360,7 +360,7 @@ export function layoutModel(model: ArchModel): LayoutResult {
       }
 
       if (u.kind === 'boundary') {
-        const bw = maxW + B_PAD * 2;
+        const bw = Math.max(maxW + B_PAD * 2, measureText(u.name, 13) + 32);
         const bh = memberTop + contentH + B_PAD;
         boundaryFrames.push({ id: u.boundaryId ?? u.key, name: u.name, x: curX - B_PAD, y: yC, w: bw, h: bh });
         maxW = bw;
@@ -464,15 +464,22 @@ export function layoutModel(model: ArchModel): LayoutResult {
     members: internal.map((c) => c.id),
     x: itemRegion.x - PAD,
     y: itemRegion.y - PAD - ITEM_TITLE_H,
-    w: Math.max(itemRegion.w + PAD * 2, MIN_ITEM_W),
+    w: Math.max(itemRegion.w + PAD * 2, MIN_ITEM_W, measureText(model.item.name, 16) + 32),
     h: itemRegion.h + PAD * 2 + ITEM_TITLE_H,
   };
 
   // horizontally center content inside a widened item frame
-  const shiftX = Math.max(0, (item.w - itemRegion.w) / 2 - (itemRegion.x - item.x - PAD));
+  const shiftX = Math.max(0, (item.w - itemRegion.w - PAD * 2) / 2);
   if (shiftX > 0.5) {
     for (const c of components) c.x += shiftX;
     for (const b of boundaries) b.x += shiftX;
+  }
+
+  // Align outside entities to the final (possibly widened) item boundary.
+  // This keeps the requested clearance even for very small internal diagrams.
+  for (const c of components.filter(c => c.isExternal)) {
+    const original = compBoxes.get(c.id);
+    c.x = original && original.x < 0 ? item.x - EXT_GAP - c.w : item.x + item.w + EXT_GAP;
   }
 
   // Side-positioned external entities may start left of the canvas origin.
