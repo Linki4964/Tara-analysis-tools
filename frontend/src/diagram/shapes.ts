@@ -13,6 +13,7 @@
  *   arrow                    →  endpoints x1,y1 → x2,y2
  */
 
+import type { AssetCode } from './domainGraph';
 import { layoutModel } from './layout';
 import { measureText } from './text';
 import { clearSegment, inflate, overlaps, routeBetween, simplify, type Box, type Point } from './routing';
@@ -23,7 +24,7 @@ import {
   FONT_STACK,
   ITEM_STYLE,
 } from './colors';
-import type { ArchModel } from './types';
+import { readShapeProvenance, type ArchModel, type ShapeProvenance } from './types';
 
 export type ToolId = 'select' | 'rect' | 'dashedRect' | 'circle' | 'arrowSingle' | 'arrowDouble' | 'text';
 export type ShapeKind = 'rect' | 'dashedRect' | 'circle' | 'arrow' | 'text';
@@ -32,7 +33,24 @@ export type HandleId =
   | 'nw' | 'n' | 'ne' | 'e' | 'se' | 's' | 'sw' | 'w'
   | 'a' | 'b';
 
-export interface DrawShape {
+export interface DrawShape extends ShapeProvenance {
+  isTargetItem?: boolean;
+  isTargetDomain?: boolean;
+  flowType?: 'system_boundary' | 'domain' | 'component';
+  parentId?: string;
+  assetCode?: AssetCode;
+  nodeKind?: string;
+  category?: string;
+  orphan?: boolean;
+  evidence?: string;
+  targetReviewed?: boolean;
+  itemAliases?: string[];
+  builtInControls?: {id: string; name: string; evidence: string}[];
+  relationType?: string;
+  relationStatus?: 'documented' | 'confirmed' | 'candidate';
+
+  isAssessmentRole?: boolean;
+  isBoundaryInterface?: boolean;
   id: string;
   kind: ShapeKind;
   /** bbox (model units); meaningful for all kinds except `arrow` */
@@ -110,8 +128,9 @@ export const DEFAULT_FONT = 14;
 /* ---------------------------------------------------------------- */
 
 /** Stable, collision-free id factory inside a list of shapes. */
-export function makeShapeIdFactory(shapes: DrawShape[]) {
-  const used = new Set(shapes.map((s) => s.id));
+export function makeShapeIdFactory(shapes: DrawShape[], reserved?: ReadonlySet<string>) {
+  const used = new Set(reserved);
+  for (const shape of shapes) used.add(shape.id);
   const counters = new Map<string, number>();
   return (prefix = 'sh'): string => {
     for (let i = (counters.get(prefix) ?? 0) + 1; ; i++) {
@@ -133,6 +152,7 @@ function blankShape(kind: ShapeKind): DrawShape {
   return {
     id: '',
     kind,
+    created_by: 'human', last_modified_by: 'human',
     x: 0, y: 0, w: 0, h: 0,
     x1: 0, y1: 0, x2: 0, y2: 0, bends: [],
     fill: '#ffffff', stroke: '#334155', strokeWidth: 1.8, dashed: false,
@@ -448,6 +468,36 @@ export function arrowPolylinePoints(s: DrawShape): Array<{ x: number; y: number 
   return simplify([start, ...bends, end]);
 }
 
+export function roundedOrthogonalPath(points: Array<{ x: number; y: number }>, radius = 8): string {
+  if (points.length < 2) return '';
+  const clean = points.filter((point, index) => index === 0 || point.x !== points[index - 1].x || point.y !== points[index - 1].y);
+  let path = `M ${clean[0].x} ${clean[0].y}`;
+  for (let index = 1; index < clean.length - 1; index++) {
+    const previous = clean[index - 1];
+    const corner = clean[index];
+    const next = clean[index + 1];
+    const inLength = Math.hypot(corner.x - previous.x, corner.y - previous.y);
+    const outLength = Math.hypot(next.x - corner.x, next.y - corner.y);
+    const cross = (corner.x - previous.x) * (next.y - corner.y) - (corner.y - previous.y) * (next.x - corner.x);
+    if (inLength < 0.01 || outLength < 0.01 || Math.abs(cross) < 0.01) {
+      path += ` L ${corner.x} ${corner.y}`;
+      continue;
+    }
+    const r = Math.min(radius, inLength / 2, outLength / 2);
+    const entry = {
+      x: corner.x - ((corner.x - previous.x) / inLength) * r,
+      y: corner.y - ((corner.y - previous.y) / inLength) * r,
+    };
+    const exit = {
+      x: corner.x + ((next.x - corner.x) / outLength) * r,
+      y: corner.y + ((next.y - corner.y) / outLength) * r,
+    };
+    path += ` L ${entry.x} ${entry.y} Q ${corner.x} ${corner.y} ${exit.x} ${exit.y}`;
+  }
+  const last = clean[clean.length - 1];
+  return `${path} L ${last.x} ${last.y}`;
+}
+
 /**
  * Re-derive the endpoints of every attached arrow from its anchors, and drop
  * anchors that point at a shape that no longer exists (end becomes free). Pure
@@ -459,7 +509,15 @@ export function resolveConnectors(shapes: DrawShape[]): DrawShape[] {
   const solids = shapes.filter(s => (s.kind === 'rect' && !s.dashed) || s.kind === 'circle');
   const obstacleBoxes = solids.map(s => ({ id: s.id, box: rectOf(s) }));
   const pairs = new Map<string, number>();
+  const linked = new Set<string>();
+  for (const edge of shapes) {
+    if (edge.kind === 'arrow' && edge.ca && edge.cb && edge.ca !== edge.cb && byId.has(edge.ca) && byId.has(edge.cb)) {
+      linked.add(edge.ca);
+      linked.add(edge.cb);
+    }
+  }
   return shapes.map(s => {
+    if (s.flowType === 'component') return { ...s, orphan: !linked.has(s.id) };
     if (s.kind !== 'arrow') return s;
     const a = s.ca ? anchorOf(byId.get(s.ca)) : null;
     const b = s.cb ? anchorOf(byId.get(s.cb)) : null;
@@ -520,7 +578,17 @@ function edgeLabelLines(text: string, font: number): string[] {
 export function boundaryTitleBounds(s: DrawShape): Box | null {
   if (!(s.kind === 'dashedRect' || (s.kind === 'rect' && s.dashed)) || !s.text || s.headerFill) return null;
   const h = s.text.split('\n').length * s.fontSize * 1.25 + 4;
-  return { x: s.x + 8, y: s.y - h / 2, w: textWidth(s.text, s.fontSize) + 12, h };
+  return { x: s.x + 8, y: s.flowType ? s.y + 8 : s.y - h / 2, w: textWidth(s.text, s.fontSize) + 12, h };
+}
+
+export function shortFlowLabel(full: string): string {
+  const chars = Array.from(full);
+  return chars.length > 10 ? chars.slice(0, 8).join('') + '...' : full;
+}
+
+export function flowCaption(s: DrawShape, compact: boolean) {
+  const label = compact ? shortFlowLabel(s.text || '') : s.text;
+  return s.relationStatus === 'candidate' ? ['待确认', label].filter(Boolean).join(' · ') : label;
 }
 
 export function edgeLabels(shapes: DrawShape[]): Map<string, EdgeLabel> {
@@ -532,12 +600,14 @@ export function edgeLabels(shapes: DrawShape[]): Map<string, EdgeLabel> {
     const title = boundaryTitleBounds(s);
     if (title) occupied.push(inflate(title, 4));
   }
+  const components = new Set(shapes.filter(s => s.flowType === 'component').map(s => s.id));
   const arrows = shapes.filter(s => s.kind === 'arrow');
   const paths = new Map(arrows.map(s => [s.id, arrowPolylinePoints(s)]));
   for (const s of arrows) {
-    if (!s.text) continue;
+    if (!s.text && s.relationStatus !== 'candidate') continue;
     const font = s.fontSize || 12;
-    const lines = edgeLabelLines(s.text, font);
+    const isDomainEdge = s.ca && s.cb && components.has(s.ca) && components.has(s.cb);
+    const lines = edgeLabelLines(flowCaption(s, !!isDomainEdge), font);
     const w = Math.max(...lines.map(l => measureText(l, font))) + 12;
     const h = lines.length * font * 1.25 + 4;
     const points = paths.get(s.id)!;
@@ -717,7 +787,25 @@ export function sanitizeShapes(input: unknown): DrawShape[] {
     const base = blankShape(kind);
     const s: DrawShape = {
       ...base,
+      ...readShapeProvenance(o),
       id: ensureId(o.id, kind === 'rect' ? 'r' : kind === 'arrow' ? 'a' : kind === 'circle' ? 'o' : 't'),
+      isTargetItem: o.isTargetItem === true,
+      isTargetDomain: o.isTargetDomain === true,
+      isBoundaryInterface: o.isBoundaryInterface === true ||
+        ['bluetooth', 'obd', 'wifi', 'cellular'].includes(String(o.nodeKind)),
+      isAssessmentRole: o.isAssessmentRole === true || ['actor','attacker'].includes(String(o.nodeKind)),
+      relationStatus: o.relationStatus === 'documented' || o.relationStatus === 'confirmed' || o.relationStatus === 'candidate' ? o.relationStatus : undefined,
+      evidence: typeof o.evidence === 'string' ? o.evidence : undefined,
+      targetReviewed: o.targetReviewed === true,
+      itemAliases: Array.isArray(o.itemAliases) ? o.itemAliases.filter((v): v is string => typeof v === 'string') : undefined,
+      builtInControls: Array.isArray(o.builtInControls) ? o.builtInControls.filter(v =>
+        v && typeof v.id === 'string' && typeof v.name === 'string' && typeof v.evidence === 'string') : undefined,
+      relationType: typeof o.relationType === 'string' ? o.relationType : undefined,
+      flowType: o.flowType === 'system_boundary' || o.flowType === 'domain' || o.flowType === 'component' ? o.flowType : undefined,
+      parentId: typeof o.parentId === 'string' ? o.parentId : undefined,
+      assetCode: ['Hw','Sw','Da','Ee','Dt'].includes(String(o.assetCode)) ? o.assetCode as AssetCode : undefined,
+      nodeKind: typeof o.nodeKind === 'string' ? o.nodeKind : undefined,
+      category: typeof o.category === 'string' ? o.category : undefined,
       x: numOr(o.x, 0),
       y: numOr(o.y, 0),
       w: Math.max(0, numOr(o.w, 100)),
@@ -771,6 +859,33 @@ export function sanitizeShapes(input: unknown): DrawShape[] {
     }
   }
   return out.filter((shape) => !mergedLabels.has(shape.id));
+}
+
+/** Stamp actual board edits. Routing and orphan state are computed from the
+ * graph, so they do not constitute a modification to an unrelated object. */
+export function recordShapeEdit(previous: DrawShape[], next: DrawShape[], author: 'human' | 'ai'): DrawShape[] {
+  const byId = new Map(previous.map(s => [s.id, s]));
+  return next.map(s => {
+    const original = byId.get(s.id);
+    if (!original) return { ...s, created_by: author, last_modified_by: author };
+    const ignored = new Set(['created_by', 'last_modified_by', 'orphan']);
+    if (s.kind === 'arrow' && original.kind === 'arrow') {
+      ignored.add('bends');
+      if (s.ca && s.ca === original.ca && s.caSide === original.caSide) {
+        ignored.add('x1'); ignored.add('y1');
+      }
+      if (s.cb && s.cb === original.cb && s.cbSide === original.cbSide) {
+        ignored.add('x2'); ignored.add('y2');
+      }
+    }
+    const keys = new Set([...Object.keys(original), ...Object.keys(s)]);
+    const changed = Array.from(keys).some(key => !ignored.has(key) &&
+      JSON.stringify(original[key as keyof DrawShape]) !== JSON.stringify(s[key as keyof DrawShape]));
+    return {
+      ...s, created_by: original.created_by,
+      last_modified_by: changed ? author : original.last_modified_by,
+    };
+  });
 }
 
 /* ---------------------------------------------------------------- */
@@ -882,7 +997,15 @@ export function flattenArchModel(model: ArchModel): DrawShape[] {
     });
   }
 
-  return resolveConnectors(out);
+  const provenance = new Map<string, Partial<ShapeProvenance>>([
+    [`frame-${model.item.id || 'item'}`, model.item],
+    ['frame-title-item', model.item],
+    ...model.boundaries.flatMap(b => [[`frame-${b.id}`, b], [`frame-title-${b.id}`, b]] as [string, Partial<ShapeProvenance>][]),
+    ...model.components.map(c => [`box-${c.id}`, c] as const),
+    ...model.services.map(a => [`service-label-${a.id}`, a] as const),
+    ...model.flows.map(f => [`flow-${f.id}`, f] as const),
+  ]);
+  return resolveConnectors(out.map(s => ({ ...s, ...readShapeProvenance(provenance.get(s.id) ?? {}) })));
 }
 
 /** Font stack reused at render time (export-safe system fonts). */

@@ -286,6 +286,8 @@ def build_chat_payload(
     temperature: float,
     max_tokens: int,
     provider: str = "",
+    *,
+    connection_test: bool = False,
 ) -> dict:
     """Assemble an OpenAI-compatible request body for this model."""
     payload: dict = {
@@ -303,6 +305,10 @@ def build_chat_payload(
     # reasoning_content and leave message.content empty.
     if is_qwen_model(model):
         payload["enable_thinking"] = False
+    if connection_test and provider == "deepseek" and _matches(model, ("deepseek-flash", "deepseek-v4")):
+        # The official DeepSeek API defaults to thinking mode. A connectivity
+        # probe only needs a short answer, not a reasoning-token budget.
+        payload["thinking"] = {"type": "disabled"}
     return payload
 
 

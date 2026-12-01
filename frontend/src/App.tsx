@@ -87,10 +87,10 @@ export default function App() {
   const [structuredDocxJson, setStructuredDocxJson] = useState<unknown>(null);
   const [itemDefinition, setItemDefinition] = useState('');
   const [items, setItems] = useState<ItemDefinition[]>([]);
+  const [itemDraft, setItemDraft] = useState<ItemDefinition | null>(null);
   const [diagramItemSource, setDiagramItemSource] = useState(false);
 
   const [systemDescription, setSystemDescription] = useState('');
-  const [optionalInfo, setOptionalInfo] = useState('');
   const [threatContext, setThreatContext] = useState('');
   const [assets, setAssets] = useState<Asset[]>([]);
   const [pendingAssets, setPendingAssets] = useState<Asset[]>([]);
@@ -99,10 +99,6 @@ export default function App() {
   const [assetReviewStage, setAssetReviewStage] = useState<'none' | 'draft' | 'confirmed'>('none');
   const reviewState = assetReviewStatus?.kind ?? assetReviewStage;
 
-  const [inventoryScope, setInventoryScope] = useState('0');
-  const [inventoryPreview, setInventoryPreview] = useState<{
-    scope: string; candidates: { name: string; category: string; description: string }[];
-  } | null>(null);
   const [threats, setThreats] = useState<Threat[]>([]);
   const [attackPaths, setAttackPaths] = useState<AttackPath[]>([]);
   const [riskTreatments, setRiskTreatments] = useState<RiskTreatment[]>([]);
@@ -160,9 +156,25 @@ export default function App() {
     return () => { active = false; window.clearInterval(timer); };
   }, [assetProgressId]);
 
+  function reviewArchitectureAssets(result: { systemDescription: string; assets: Asset[] }) {
+    setPendingAssets(result.assets);
+    setItemDefinition(existing => existing || result.systemDescription);
+    setSystemDescription(existing => existing || result.systemDescription);
+    setDiagramItemSource(true);
+    setAssetReviewStatus(null);
+    setAssetReviewStage('draft');
+    setShowAssetReview(true);
+    setCurrentStep(2);
+  }
+
   // Load a run from history when navigated with loadRunId
   useEffect(() => {
-    const state = location.state as { loadRunId?: string; startAt?: number; diagramItemResult?: { items?: ItemDefinition[]; systemDescription?: string } } | null;
+    const state = location.state as { loadRunId?: string; startAt?: number; diagramAssets?: { systemDescription: string; assets: Asset[] }; diagramItemResult?: { items?: ItemDefinition[]; systemDescription?: string } } | null;
+    if (!state?.loadRunId && state?.diagramAssets) {
+      reviewArchitectureAssets(state.diagramAssets);
+      window.history.replaceState({}, window.document.title);
+      return;
+    }
     if (!state?.loadRunId && state?.diagramItemResult) {
       const result = state.diagramItemResult;
       setItems(result.items || []);
@@ -200,6 +212,11 @@ export default function App() {
           setDiagramItemSource(data.source === "architecture_diagram");
         }
         if (step.step_number === 2) {
+          if (data.source === 'architecture_registry' && typeof data.systemDescription === 'string') {
+            const description = data.systemDescription;
+            setSystemDescription(existing => existing || description);
+            setItemDefinition(existing => existing || description);
+          }
           if (data.projectName) setProjectName(data.projectName as string);
           if (Array.isArray(data.assets)) {
             setAssets(data.assets as Asset[]);
@@ -222,19 +239,10 @@ export default function App() {
       // Backend unavailable / run missing: still allow continuing from the requested step.
       setCurrentStep(startAt);
     }).finally(() => {
+      if (state.diagramAssets) reviewArchitectureAssets(state.diagramAssets);
       setResolvingRun(false);
     });
   }, [location.state]);
-
-  const canOpenStep = (step: Step) => {
-    if (step === 0) return true;
-    if (step === 1) return true;
-    if (step === 2) return Boolean(itemDefinition);
-    if (step === 3) return assets.length > 0;
-    if (step === 4) return threats.length > 0;
-    if (step === 5) return attackPaths.length > 0;
-    return false;
-  };
 
   const stepDone = (step: Step) => {
     if (step === 0) return diagramNodeCount > 0;
@@ -359,28 +367,43 @@ export default function App() {
         }
       }
 
-      await extractItemDefinition(sourceText, data.metadata.filename, runId);
+      setBusy('AI 正在识别 Item Definition...');
+      const extracted = await taraApi.extractItems({ extractedText: sourceText, filename: data.metadata.filename });
+      await applyExtractedItems(extracted, runId, items.length > 0);
     });
   }
 
-  async function extractItemDefinition(text: string, filename?: string, runIdOverride?: string | null) {
-    await run(
-      'AI 正在识别 Item Definition...',
-      async () => {
-        const runId = runIdOverride || await ensureRun(projectName || filename?.replace(/\.[^.]+$/, ''), filename);
-        return taraApi.extractItems({ extractedText: text, filename, runId: runId || undefined });
-      },
-      (data) => {
-        setItemDefinition(data.systemDescription);
-        setSystemDescription(data.systemDescription);
-        setItems(data.items || []);
-        setInventoryPreview(null);
-        setInventoryScope("0");
-        setDiagramItemSource(false);
-        setCurrentStep(2);
-        void persistAfterStep(1, 'item_definition');
-      }
-    );
+  function itemDescription(entries: ItemDefinition[]) {
+    return entries.map(item => [
+      item.itemName, item.description,
+      ...item.functions.map(fn => [fn.functionName, fn.description].filter(Boolean).join('：')),
+    ].filter(Boolean).join('\n')).join('\n\n');
+  }
+
+  async function saveItemResults(nextItems: ItemDefinition[], description: string, runId: string | null, fromDiagram = diagramItemSource) {
+    if (runId) await taraApi.saveItems(runId, { items: nextItems, systemDescription: description, fromDiagram });
+    setItems(nextItems);
+    setItemDefinition(description);
+    setSystemDescription(description);
+  }
+
+  async function applyExtractedItems(
+    data: { items: ItemDefinition[]; systemDescription: string }, runId: string | null, append: boolean,
+  ) {
+    const existing = append ? items : [];
+    const ids = new Set(existing.map(item => item.itemId));
+    let sequence = existing.length + 1;
+    const imported = (data.items || []).map(item => {
+      let id = item.itemId;
+      while (!id || ids.has(id)) id = 'ITEM-' + String(sequence++).padStart(3, '0');
+      ids.add(id);
+      return { ...item, itemId: id };
+    });
+    const description = append
+      ? [itemDefinition, data.systemDescription].filter(Boolean).join('\n\n')
+      : data.systemDescription;
+    await saveItemResults([...existing, ...imported], description, runId, append && diagramItemSource);
+    if (!append) setDiagramItemSource(false);
   }
 
   async function requestDiagramAssets(
@@ -397,7 +420,6 @@ export default function App() {
       const assetData = await taraApi.generateAssets({
         projectName: name,
         systemDescription: description,
-        optionalInfo,
         runId: runId || undefined,
         fromDiagram: true,
         progressId,
@@ -434,8 +456,6 @@ export default function App() {
       setItemDefinition(data.systemDescription);
       setSystemDescription(data.systemDescription);
       setItems(data.items);
-      setInventoryPreview(null);
-      setInventoryScope("0");
       setManualItemDefinition(data.systemDescription);
       setDiagramItemSource(true);
       report('ok', `已解析 ${data.items.length} 个相关项，相关项定义已保留。`);
@@ -459,16 +479,25 @@ export default function App() {
   function useManualInput() {
     const text = manualItemDefinition.trim();
     if (text.length < 20) {
-      setError('请上传文档，或手动输入至少 20 个字符的系统描述。');
+      setError('请输入至少 20 个字符的系统描述。');
       return;
     }
-    setItemDefinition(text);
-    setSystemDescription(text);
-    setItems([]);
-    setInventoryPreview(null);
-    setInventoryScope("0");
-    setDiagramItemSource(false);
-    setCurrentStep(2);
+    void run('AI 正在识别 Item Definition...', async () => {
+      const runId = await ensureRun(projectName);
+      const extracted = await taraApi.extractItems({ extractedText: text });
+      await applyExtractedItems(extracted, runId, items.length > 0);
+      setManualItemDefinition('');
+    }, () => undefined);
+  }
+
+  async function updateItem(updated: ItemDefinition) {
+    const nextItems = items.map(item => item.itemId === updated.itemId ? updated : item);
+    setBusy('正在保存相关项...');
+    try {
+      await saveItemResults(nextItems, itemDescription(nextItems), currentRunId);
+    } finally {
+      setBusy('');
+    }
   }
 
   function handleGenerateAssets() {
@@ -487,7 +516,7 @@ export default function App() {
       '正在分析系统并识别资产...',
       async () => {
         const runId = await ensureRun(projectName);
-        return taraApi.generateAssets({ projectName, systemDescription, optionalInfo, runId: runId || undefined, fromDiagram: diagramItemSource });
+        return taraApi.generateAssets({ projectName, systemDescription, runId: runId || undefined, fromDiagram: diagramItemSource });
       },
       (data) => {
         setPendingAssets(data.assets || []);
@@ -496,26 +525,6 @@ export default function App() {
         setShowAssetReview(true);
         setToast('AI 资产识别完成，请先审核确认。');
       }
-    );
-  }
-
-  function handlePreviewInventory() {
-    const item = inventoryScope === 'all' ? undefined : items[Number(inventoryScope)];
-    const scope = item?.itemName ?? '系统描述';
-    const source = item
-      ? [item.itemName, item.description, ...(item.functions || []).map(fn => `${fn.functionName}：${fn.description || ''}`)].filter(Boolean).join('\n')
-      : systemDescription.trim();
-    if (!source.trim() || source.length > 6000) {
-      setError('请选择一个较小的相关项（预览范围最多 6000 个字符）。');
-      return;
-    }
-    run(
-      '正在生成轻量资产候选预览...',
-      () => taraApi.previewAssetInventory(source),
-      data => {
-        setInventoryPreview({ scope, candidates: data.candidates });
-        setToast(`已生成 ${data.candidates.length} 个待核对候选项，未改变正式资产结果。`);
-      },
     );
   }
 
@@ -655,7 +664,6 @@ export default function App() {
       const assetData = await taraApi.generateAssets({
         projectName,
         systemDescription: nextSystemDescription,
-        optionalInfo,
         runId: runId || undefined,
       });
       const nextAssets = assetData.assets || [];
@@ -842,7 +850,8 @@ export default function App() {
           <div className="step-wrap" key={step.id}>
             <button
               className={`step-item ${currentStep === step.id ? 'active' : ''} ${stepDone(step.id) ? 'done' : ''}`}
-              disabled={!canOpenStep(step.id)}
+              aria-current={currentStep === step.id ? 'step' : undefined}
+              aria-label={step.label}
               onClick={() => setCurrentStep(step.id)}
               type="button"
             >
@@ -878,7 +887,7 @@ export default function App() {
         </div>
       )}
 
-      <div className={`workspace-body ${currentStep === 2 && showAssetReview ? "workspace-body--review" : ""}`}>
+      <div className="workspace-body">
       <main className="main-container">
         {currentStep === 0 && (
           currentRunId === null && resolvingRun ? (
@@ -897,7 +906,16 @@ export default function App() {
                 onAnalyze={handleDiagramItemExtraction}
                 recognizedItems={diagramItemSource ? items : EMPTY_ITEM_DEFINITIONS}
                 onOpenItemDraft={openLocalItemDraft}
-                onNext={() => setCurrentStep(1)}
+                onNext={async diagram => {
+                  if (diagramItemSource && items.length) { setCurrentStep(1); return; }
+                  if(assets.length || pendingAssets.length){setCurrentStep(2);return;}
+                  if (!diagram.shapes.some(s => s.flowType === 'component')) {
+                    setCurrentStep(1);
+                    return;
+                  }
+                  const runId = await ensureRun(projectName || diagram.name);
+                  reviewArchitectureAssets(await taraApi.diagramAssets({ projectName, diagram, runId: runId || undefined }));
+                }}
               />
             </div>
           )
@@ -911,17 +929,16 @@ export default function App() {
             rightSubtitle={itemDefinition ? `已识别 ${items.length} 个相关项` : '等待提取...'}
             left={
               <>
-                <Field label="项目名称">
-                  <input className="form-input" value={projectName} onChange={(event) => setProjectName(event.target.value)} placeholder="例如：TBOX 远程控制系统" />
-                </Field>
-                <Field label="上传文档">
+                <Field label={items.length ? '上传并追加相关项' : '上传文档'}>
                   <label className="drop-zone">
                     <input
                       className="file-input-hidden"
                       type="file"
+                      disabled={Boolean(busy)}
                       accept=".docx,.pdf,.txt,.json,.md,.csv"
                       onChange={(event) => {
                         const file = event.target.files?.[0];
+                        event.target.value = '';
                         if (file) void handleUpload(file);
                       }}
                     />
@@ -971,66 +988,81 @@ export default function App() {
                 <button className="btn-generate btn-generate--secondary" type="button" onClick={handleRunFullAnalysis} disabled={Boolean(busy)}>
                   <ShieldCheck size={20} /> 一键完整分析
                 </button>
+                {itemDefinition && (
+                  <button className="btn-generate" type="button" onClick={() => setCurrentStep(2)}
+                    disabled={Boolean(busy) || Boolean(itemDraft)}>
+                    进入资产识别 <ChevronRight size={20} />
+                  </button>
+                )}
               </>
             }
-            right={<Step1Result items={items} itemDefinition={itemDefinition} structuredDocxJson={structuredDocxJson} filename={document?.metadata.filename} />}
+            right={<Step1Result items={items} itemDefinition={itemDefinition} structuredDocxJson={structuredDocxJson}
+              filename={document?.metadata.filename} busy={Boolean(busy)} onSave={updateItem}
+              draft={itemDraft} setDraft={setItemDraft} />}
           />
         )}
 
         {currentStep === 2 && (
-          <StepPanel
-            leftTitle="资产识别"
-            leftSubtitle="根据系统描述识别需要保护的安全资产"
-            rightTitle="识别出的资产"
-            rightSubtitle={assets.length ? `已识别 ${assets.length} 个资产` : '等待生成...'}
-            left={
-              <>
-                <Field label="系统描述">
-                  <textarea className="form-textarea" rows={11} value={systemDescription} onChange={(event) => setSystemDescription(event.target.value)} />
-                  <div className="char-count">{systemDescription.length} 个字符</div>
-                </Field>
-                <Field label="补充信息（可选）">
-                  <textarea className="form-textarea form-textarea--small" rows={4} value={optionalInfo} onChange={(event) => setOptionalInfo(event.target.value)} />
-                </Field>
+          <section className="step-panel asset-identification">
+            <div className="panel-left asset-identification-actions">
+              <PanelHeader title="资产识别" />
+              <div className="panel-body">
                 <button className="btn-generate" type="button" onClick={handleGenerateAssets} disabled={Boolean(busy)}>
-                  <Activity size={20} /> AI 解析资产
+                  <Activity size={20} /> 解析资产
                 </button>
-                <div className="inventory-preview-panel">
-                  <div className="inventory-preview-heading">网关响应不完整？可先预览小范围清单</div>
-                  <div className="inventory-preview-note">仅摘录资料中的名称、类别和用途；不会生成损害场景，不计为正式资产识别结果。</div>
-                  <Field label="本次预览范围">
-                    <select className="form-input" value={items.length ? inventoryScope : 'all'} onChange={event => setInventoryScope(event.target.value)} disabled={Boolean(busy)}>
-                      {items.map((item, index) => <option key={`${item.itemId}-${index}`} value={String(index)}>{item.itemName}</option>)}
-                      <option value="all">当前系统描述</option>
-                    </select>
-                  </Field>
-                  <button className="btn-generate btn-generate--secondary" type="button" onClick={handlePreviewInventory} disabled={Boolean(busy) || (!items.length && !systemDescription.trim())}>
-                    <FileSearch size={18} /> 预览轻量资产清单
-                  </button>
-                  {inventoryPreview && (
-                    <div className="inventory-preview-results" role="region" aria-label="资产候选预览">
-                      <strong>{inventoryPreview.scope} · {inventoryPreview.candidates.length} 项候选</strong>
-                      {inventoryPreview.candidates.length === 0 && <p>该范围内未摘录到明确候选项。</p>}
-                      {inventoryPreview.candidates.map((candidate, index) => (
-                        <div className="inventory-preview-item" key={index}>
-                          <strong>{candidate.name}</strong><span>{candidate.category}</span><p>{candidate.description}</p>
+                <button className="btn-generate btn-generate--secondary" type="button" onClick={() => setCurrentStep(3)}
+                  disabled={Boolean(busy) || assets.length === 0 || reviewState === 'draft'}>
+                  下一步 <ChevronRight size={20} />
+                </button>
+              </div>
+            </div>
+            <div className="panel-right asset-identification-items">
+              <PanelHeader title="识别的相关项" subtitle={items.length ? items.length + ' 个相关项' : undefined} />
+              <div className="panel-body panel-body-results">
+                {items.length ? (
+                  <div className="result-list">
+                    {items.map((item, index) => (
+                      <article className="item-def-card" key={item.itemId + '-' + index}>
+                        <div className="item-def-card-header">
+                          <span className="item-def-card-id">{item.itemId}</span>
+                          <span className="item-def-card-name">{item.itemName}</span>
                         </div>
-                      ))}
-                    </div>
+                        {item.description && <div className="item-def-card-desc">{item.description}</div>}
+                        {item.functions.length > 0 && (
+                          <ul className="item-def-functions">
+                            {item.functions.map((fn, index) => (
+                              <li key={fn.functionId + '-' + index}>
+                                {fn.functionName}{fn.description && '：' + fn.description}
+                              </li>
+                            ))}
+                          </ul>
+                        )}
+                      </article>
+                    ))}
+                  </div>
+                ) : <Placeholder icon={<FileSearch size={42} />} text="暂无已识别的相关项。" />}
+              </div>
+            </div>
+            <div className="panel-right asset-identification-results">
+              <PanelHeader title="识别出的资产" subtitle={assets.length ? '已识别 ' + assets.length + ' 个资产' : undefined} />
+              {showAssetReview ? (
+                <AssetReviewDrawer assets={pendingAssets} status={assetReviewStatus}
+                  confirmed={assetReviewStage === 'confirmed'} canvasLink={false} matchCount={null}
+                  onHighlight={ignoreAssetHighlight} onClose={() => setShowAssetReview(false)}
+                  onAdd={addPendingAsset} onRemove={removePendingAsset} onChange={updatePendingAsset} onConfirm={confirmAssets} />
+              ) : (
+                <div className="panel-body panel-body-results">
+                  {reviewState !== 'none' && (
+                    <button className="btn-link asset-identification-review" type="button" onClick={() => setShowAssetReview(true)}>
+                      {reviewState === 'confirmed' ? '查看已确认资产' : '打开资产审核'}
+                    </button>
                   )}
+                  <BusyBlock busy={busy} match={['正在分析系统并识别资产...']} />
+                  <AssetResults assets={assets} onExport={exportJson} onCopy={copyJson} />
                 </div>
-                <button className="btn-generate btn-generate--secondary" type="button" onClick={() => setCurrentStep(3)} disabled={Boolean(busy) || assets.length === 0}>
-                  <ChevronRight size={20} /> 进入威胁分析
-                </button>
-                <button className="btn-generate btn-generate--secondary" type="button" onClick={handleRunFullAnalysis} disabled={Boolean(busy)}>
-                  <ShieldCheck size={20} /> 一键完整分析
-                </button>
-                {reviewState !== "none" && !showAssetReview && <button className="btn-link" type="button" onClick={() => setShowAssetReview(true)}>{assetReviewStage === "confirmed" && !assetReviewStatus ? "查看已确认资产" : "打开资产审核"}（{pendingAssets.length}）</button>}
-                <BusyBlock busy={busy} match={['正在分析系统并识别资产...']} />
-              </>
-            }
-            right={<AssetResults assets={assets} onExport={exportJson} onCopy={copyJson} />}
-          />
+              )}
+            </div>
+          </section>
         )}
 
         {currentStep === 3 && (
@@ -1104,12 +1136,6 @@ export default function App() {
         )}
       </main>
 
-      {currentStep === 2 && showAssetReview && (
-        <AssetReviewDrawer assets={pendingAssets} status={assetReviewStatus}
-          confirmed={assetReviewStage === 'confirmed'} canvasLink={false} matchCount={null}
-          onHighlight={ignoreAssetHighlight} onClose={() => setShowAssetReview(false)}
-          onAdd={addPendingAsset} onRemove={removePendingAsset} onChange={updatePendingAsset} onConfirm={confirmAssets} />
-      )}
       </div>
 
       {showExportModal && (
@@ -1162,11 +1188,11 @@ function StepPanel({ leftTitle, leftSubtitle, rightTitle, rightSubtitle, left, r
   );
 }
 
-function PanelHeader({ title, subtitle }: { title: string; subtitle: string }) {
+function PanelHeader({ title, subtitle }: { title: string; subtitle?: string }) {
   return (
     <div className="panel-header">
       <h2 className="panel-title">{title}</h2>
-      <span className="panel-subtitle">{subtitle}</span>
+      {subtitle && <span className="panel-subtitle">{subtitle}</span>}
     </div>
   );
 }
@@ -1201,7 +1227,26 @@ function ContextSummary({ title, lines }: { title: string; lines: string[] }) {
   );
 }
 
-function Step1Result({ items, itemDefinition, structuredDocxJson, filename }: { items: ItemDefinition[]; itemDefinition: string; structuredDocxJson: unknown; filename?: string }) {
+function Step1Result({ items, itemDefinition, structuredDocxJson, filename, busy, onSave, draft, setDraft }: {
+  items: ItemDefinition[]; itemDefinition: string; structuredDocxJson: unknown; filename?: string;
+  busy: boolean; onSave: (item: ItemDefinition) => Promise<void>;
+  draft: ItemDefinition | null; setDraft: (item: ItemDefinition | null) => void;
+}) {
+  const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState('');
+  async function save() {
+    if (!draft || !draft.itemName.trim()) return;
+    setSaving(true);
+    setSaveError('');
+    try {
+      await onSave({ ...draft, itemName: draft.itemName.trim() });
+      setDraft(null);
+    } catch (error) {
+      setSaveError(error instanceof Error ? error.message : '保存失败');
+    } finally {
+      setSaving(false);
+    }
+  }
   if (!itemDefinition && !structuredDocxJson) {
     return <Placeholder icon={<FileSearch size={62} />} text="上传文档后，AI 将自动识别相关项并整理系统描述。" />;
   }
@@ -1225,25 +1270,41 @@ function Step1Result({ items, itemDefinition, structuredDocxJson, filename }: { 
             <span className="item-def-list-count">{items.length} 个相关项</span>
           </div>
           {items.map((item) => (
-            <div className="item-def-card" key={item.itemId}>
-              <div className="item-def-card-header">
-                <span className="item-def-card-id">{item.itemId}</span>
-                <span className="item-def-card-name">{item.itemName}</span>
-              </div>
-              <div className="item-def-card-desc">{item.description}</div>
-              {item.functions.length > 0 && (
-                <div className="item-def-functions">
-                  <div className="item-def-functions-title">子功能 ({item.functions.length})</div>
-                  {item.functions.map((fn) => (
-                    <div className="item-def-function-item" key={`${item.itemId}-${fn.functionId}`}>
-                      <span className="item-def-function-id">{fn.functionId}</span>
-                      <span className="item-def-function-name">{fn.functionName}</span>
-                      <span className="item-def-function-desc">{fn.description}</span>
-                    </div>
-                  ))}
+            draft?.itemId === item.itemId ? (
+              <div className="item-def-card" key={item.itemId}>
+                <Field label="相关项名称">
+                  <input className="form-input" aria-label="相关项名称" value={draft.itemName} disabled={saving}
+                    onChange={event => setDraft({ ...draft, itemName: event.target.value })} />
+                </Field>
+                <Field label="描述">
+                  <textarea className="form-textarea" aria-label="相关项描述" rows={3} value={draft.description} disabled={saving}
+                    onChange={event => setDraft({ ...draft, description: event.target.value })} />
+                </Field>
+                {draft.functions.map((fn, index) => (
+                  <Field key={fn.functionId} label={'子功能 ' + (index + 1)}>
+                    <input className="form-input" aria-label={'子功能名称 ' + (index + 1)} value={fn.functionName} disabled={saving}
+                      onChange={event => setDraft({ ...draft, functions: draft.functions.map((value, i) => i === index ? { ...value, functionName: event.target.value } : value) })} />
+                    <textarea className="form-textarea" aria-label={'子功能描述 ' + (index + 1)} rows={2} value={fn.description} disabled={saving}
+                      onChange={event => setDraft({ ...draft, functions: draft.functions.map((value, i) => i === index ? { ...value, description: event.target.value } : value) })} />
+                  </Field>
+                ))}
+                {saveError && <p role="alert">{saveError}</p>}
+                <div className="asset-review-actions">
+                  <button type="button" className="btn-export btn-export--secondary" disabled={saving} onClick={() => setDraft(null)}>取消</button>
+                  <button type="button" className="btn-export" disabled={busy || saving || !draft.itemName.trim()} onClick={() => void save()}>保存修改</button>
                 </div>
-              )}
-            </div>
+              </div>
+            ) : (
+              <button className="item-def-card item-def-card-toggle" key={item.itemId} type="button"
+                aria-expanded={false} aria-label={'编辑 ' + item.itemName} disabled={busy || Boolean(draft)}
+                onClick={() => { setSaveError(''); setDraft(item); }}>
+                <span className="item-def-card-header">
+                  <span className="item-def-card-id">{item.itemId}</span>
+                  <span className="item-def-card-name">{item.itemName}</span>
+                  <ChevronDown size={16} />
+                </span>
+              </button>
+            )
           ))}
         </div>
       )}
@@ -1261,7 +1322,7 @@ function Step1Result({ items, itemDefinition, structuredDocxJson, filename }: { 
 }
 
 function AssetResults({ assets, onExport, onCopy }: { assets: Asset[]; onExport: (key: JsonKey) => void; onCopy: (key: JsonKey) => void }) {
-  if (!assets.length) return <Placeholder icon={<Shield size={62} />} text="点击生成资产清单，AI 将识别所有需要保护的安全资产。" />;
+  if (!assets.length) return <Placeholder icon={<Shield size={62} />} text="点击「解析资产」开始识别。" />;
   return (
     <>
       <SummaryBar items={[['资产总数', assets.length], ['资产类型', new Set(assets.map((asset) => asset.assetType)).size]]} />

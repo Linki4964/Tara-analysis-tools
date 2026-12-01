@@ -1,8 +1,11 @@
-import { del, get, patch, post, upload } from './client';
+import { del, get, patch, post, upload, type DiagramProgress } from './client';
 import type { ApiConfig, Asset, AttackPath, ConfigsList, Health, ItemDefinition, ProviderSpec, RiskTreatment, RunDetail, RunSummary, SavedConfig, Threat, UploadedDocument } from '../types/tara';
 import type { ArchModel, DiagramCounts, ModelChanges } from '../diagram/types';
 
+import type { DomainGraph } from '../diagram/domainGraph';
+
 export interface GenerateDiagramResult {
+  reactFlow?: DomainGraph;
   success: boolean;
   plan?: string;
   summary?: string;
@@ -56,21 +59,25 @@ export const taraApi = {
       '/api/extract-item-definition',
       payload
     ),
+  saveItems: (runId: string, payload: { items: ItemDefinition[]; systemDescription: string; fromDiagram: boolean }) =>
+    post<{ success: boolean }>(`/api/runs/${encodeURIComponent(runId)}/item-definition`, payload),
   extractDiagramItems: (payload: { projectName?: string; diagram: { name: string; shapes: unknown[] }; runId?: string }) =>
     post<{ success: boolean; items: ItemDefinition[]; systemDescription: string; itemCount: number; totalFunctions: number; diagramSummary?: { entityCount: number; flowCount: number } }>(
       '/api/extract-diagram-item-definition',
       payload
     ),
-  generateDiagramFromDocument: (file: File) =>
-    upload<GenerateDiagramResult & { source: { filename: string; charCount: number } }>('/api/generate-diagram-from-document', file),
+  diagramAssets: (payload: { projectName?: string; diagram: { name: string; shapes: unknown[] }; runId?: string }) =>
+    post<{ success: boolean; systemDescription: string; assets: Asset[] }>('/api/diagram-assets', payload),
+  generateDiagramFromDocument: (file: File, report?: DiagramProgress, runId?: string | null) =>
+    upload<GenerateDiagramResult & { source: { filename: string; charCount: number } }>(`/api/generate-diagram-from-document?progress=${!!report}&runId=${encodeURIComponent(runId || '')}`, file, report),
   generateDiagram: (payload: {
     projectName?: string;
     description: string;
     currentModel?: ArchModel | null;
     mode?: 'create' | 'modify';
     runId?: string;
-  }) =>
-    post<GenerateDiagramResult>('/api/generate-diagram', payload),
+  }, report?: DiagramProgress) =>
+    post<GenerateDiagramResult>(report ? '/api/generate-diagram?progress=true' : '/api/generate-diagram', payload, report),
   previewAssetInventory: (sourceText: string) =>
     post<{ success: boolean; previewOnly: true; candidates: { name: string; category: string; description: string }[] }>('/api/preview-asset-inventory', {sourceText}),
   generateAssets: (payload: { projectName: string; systemDescription: string; optionalInfo?: string; runId?: string; fromDiagram?: boolean; progressId?: string }) =>

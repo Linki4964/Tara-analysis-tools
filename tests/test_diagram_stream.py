@@ -71,6 +71,46 @@ class DiagramStreamTests(unittest.TestCase):
         ))
         self.assertEqual(json.loads(self.call(self.openai)), {"name": "display"})
 
+    def test_model_activity_reports_stream_progress_and_usage(self):
+        updates = []
+        result = '{"system_id":"S01","nodes":[]}'
+        reasoning = "internal reasoning sample"
+        self.urlopen.return_value = StreamingResponse(sse(
+            {"choices": [{"delta": {"reasoning_content": reasoning}}]},
+            {"choices": [{"delta": {"content": result}}]},
+            {"choices": [{"delta": {}, "finish_reason": "stop"}],
+             "usage": {"completion_tokens": 24, "completion_tokens_details": {"reasoning_tokens": 12}}},
+            "[DONE]",
+        ))
+        with llm.observe_model_activity(updates.append) as trace:
+            actual = llm.call_llm_with_info(self.openai, "Return JSON", "Test.", stream=True, stream_schema="nodes")
+            trace.emit("已完成结构化输出", force=True)
+        self.assertEqual(actual, result)
+        self.assertTrue(any("模型思考中" in update for update in updates))
+        self.assertTrue(any("正在接收最终答案" in update for update in updates))
+        self.assertIn(f"思考数据 {len(reasoning)} 字符", updates[-1])
+        self.assertIn(f"答案 {len(result)} 字符", updates[-1])
+        self.assertIn("推理 tokens：12", updates[-1])
+        self.assertIn("生成 tokens：24", updates[-1])
+        self.assertIn("阶段记录", updates[-1])
+        self.assertNotIn(reasoning, "\n".join(updates))
+
+    def test_model_activity_reports_buffered_result_without_inventing_live_events(self):
+        updates = []
+        result = '{"system_id":"S01","nodes":[]}'
+        self.urlopen.return_value = UpstreamResponse(json.dumps({
+            "choices": [{"message": {"content": result, "reasoning_content": "sample"}, "finish_reason": "stop"}],
+            "usage": {"completion_tokens": 14, "completion_tokens_details": {"reasoning_tokens": 3}},
+        }).encode(), "application/json")
+        with llm.observe_model_activity(updates.append) as trace:
+            actual = llm.call_llm_with_info(self.openai, "Return JSON", "Test.", stream_schema="nodes")
+            trace.emit("已完成结构化输出", force=True)
+        self.assertEqual(actual, result)
+        self.assertIn("思考数据 6 字符", updates[-1])
+        self.assertIn("推理 tokens：3", updates[-1])
+        self.assertNotIn("模型思考中", "\n".join(updates))
+        self.assertNotIn("sample", "\n".join(updates))
+
     def test_plain_json_from_compatible_gateway_still_works(self):
         self.urlopen.return_value = UpstreamResponse(
             json.dumps({"content": [{"type": "text", "text": '{"name":"display"}'}], "stop_reason": "end_turn"}).encode(),
@@ -168,6 +208,16 @@ class DiagramStreamTests(unittest.TestCase):
         self.assertIn("Anthropic Messages", str(err.exception))
         self.assertNotIn("not final text", str(err.exception))
 
+    def test_stream_refusal_is_distinct_from_a_missing_response(self):
+        self.urlopen.return_value = StreamingResponse(sse(
+            {"choices": [{"delta": {"refusal": "Request declined"}}]},
+            {"choices": [{"finish_reason": "stop", "delta": {}}]},
+            "[DONE]",
+        ))
+        with self.assertRaises(llm.LLMError) as raised:
+            llm.call_llm_with_info(self.openai, "Return JSON", "Test.", stream=True, stream_schema="nodes")
+        self.assertNotIsInstance(raised.exception, llm.LLMEmptyResponseError)
+
     def test_output_limit_fails_even_when_text_exists(self):
         self.urlopen.return_value = StreamingResponse(sse(
             {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": '{"name":'}},
@@ -199,6 +249,57 @@ class DiagramStreamTests(unittest.TestCase):
             self.call()
         self.assertEqual(err.exception.status_code, 504)
         self.assertIn("stream-test", str(err.exception))
+
+    def test_service_busy_errors_are_classified_and_preserve_request_id(self):
+        message = ("Service is too busy. We advise users to temporarily switch to alternative LLM API "
+                   "service providers. (request_id: busy-test)")
+        data = {"error": {"message": message}}
+        responses = [
+            StreamingResponse(sse(
+                {"choices": [{"delta": {"reasoning_content": "sample"}}]},
+                {"type": "error", **data},
+            )),
+            UpstreamResponse(json.dumps(data).encode(), "application/json"),
+        ]
+        for response in responses:
+            with self.subTest(response=type(response).__name__):
+                self.urlopen.return_value = response
+                with self.assertRaises(llm.LLMServiceBusyError) as raised:
+                    llm.call_llm_with_info(self.openai, "Return JSON", "Test.", stream=True, stream_schema="nodes")
+                self.assertEqual(raised.exception.status_code, 503)
+                self.assertIn("busy-test", str(raised.exception))
+        self.urlopen.side_effect = urllib.error.HTTPError(
+            "https://example.invalid", 503, "Service Unavailable", {"Retry-After": "9"},
+            io.BytesIO(json.dumps(data).encode()))
+        with self.assertRaises(llm.LLMServiceBusyError) as raised:
+            llm.call_llm_with_info(self.openai, "Return JSON", "Test.", stream_schema="nodes")
+        self.assertEqual(raised.exception.retry_after, 9)
+        self.assertNotIsInstance(llm._provider_error("No available channel for model main", 503),
+                                 llm.LLMServiceBusyError)
+
+    def test_proxy_read_timeout_is_typed_in_http_json_and_stream_errors(self):
+        message = ("The origin web server did not return a complete response within the 120-second "
+                   "Proxy Read Timeout window. The connection was established, but the origin took "
+                   "too long to respond. (request id: proxy-test)")
+        data = {"error": {"message": message}}
+        responses = [
+            urllib.error.HTTPError("https://example.invalid", 500, "Gateway timeout", {},
+                                   io.BytesIO(json.dumps(data).encode())),
+            UpstreamResponse(json.dumps(data).encode(), "application/json"),
+            StreamingResponse(sse({"type": "error", **data})),
+        ]
+        for response in responses:
+            with self.subTest(response=type(response).__name__):
+                self.urlopen.reset_mock(side_effect=True)
+                self.urlopen.side_effect = [response] if isinstance(response, Exception) else None
+                if not isinstance(response, Exception):
+                    self.urlopen.return_value = response
+                with self.assertRaises(llm.LLMGatewayTimeoutError) as raised:
+                    llm.call_llm_with_info(self.anthropic, "Return JSON", "Test.", stream=True, stream_schema="edges")
+                self.assertEqual(raised.exception.status_code, 504)
+                self.assertIn("120", str(raised.exception))
+                self.assertIn("proxy-test", str(raised.exception))
+                self.assertEqual(self.urlopen.call_count, 1)
 
     def test_item_definition_without_stop_marker(self):
         items = {
@@ -403,6 +504,18 @@ class DiagramStreamTests(unittest.TestCase):
             self.call()
         self.assertEqual(self.urlopen.call_count, 1)
 
+    def test_canvas_item_retries_output_limit_with_compact_prompt(self):
+        items = {"items": [{"itemName": "Display", "functions": []}]}
+        diagram = {"name": "Display", "shapes": [{"id": "a", "kind": "rect", "text": "Display"}]}
+        limit = llm.LLMOutputLimitError("truncated", 502)
+        with patch("tara_core.services.call_llm", side_effect=[limit, json.dumps(items)]) as model:
+            result = extract_item_definition_from_diagram({"diagram": diagram})
+        first, second = model.call_args_list
+        self.assertEqual(second.kwargs, first.kwargs)
+        self.assertIn(first.args[1], second.args[1])
+        self.assertGreater(second.args[3], first.args[3])
+        self.assertEqual(result["items"][0]["itemName"], "Display")
+
     def test_canvas_item_and_inventory_use_scoped_streaming(self):
         items = {"items":[{"itemName":"Display","description":"Display measurement","functions":[]}],
                  "systemDescription":"A temperature measurement and display system."}
@@ -435,11 +548,13 @@ class DiagramStreamTests(unittest.TestCase):
         self.assertFalse(llm.diagram_stream_enabled())
 
     def test_only_diagram_calls_opt_in(self):
-        with patch("tara_core.services.call_llm", return_value='{"components":[{"id":"display","name":"Display"}]}') as model:
-            self.assertTrue(generate_diagram({"description": "A temperature display device."})["success"])
-            self.assertTrue(model.call_args.kwargs["stream"])
-            self.assertTrue(generate_document_diagram({"extractedText": "A temperature display device."})["success"])
-            self.assertTrue(model.call_args.kwargs["stream"])
+        replies = ['{"systems":[]}', '{"system_id":"S00","nodes":[{"key":"phone","label":"Phone","type":"device"}]}']
+        with patch("tara_core.architecture.resolve_provider", return_value=None), patch(
+            "tara_core.architecture.call_llm", side_effect=replies * 2
+        ) as model:
+            self.assertTrue(generate_diagram({"description": "An external phone."})["success"])
+            self.assertTrue(generate_document_diagram({"extractedText": "An external phone."})["success"])
+            self.assertTrue(all(call.kwargs["stream"] for call in model.call_args_list))
 
 
 if __name__ == "__main__":

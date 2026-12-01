@@ -141,6 +141,39 @@ class ApiProfileStoreTests(unittest.TestCase):
             self.assertIn("524", json.loads(result.body)["message"])
         self.assertEqual(self.env.read_bytes(), before)
 
+    def test_deepseek_connection_probe_disables_thinking_and_has_answer_budget(self):
+        import io
+        from backend.api import routes
+        from backend.schemas import ApiConfigRequest
+        from tara_core import llm
+        from tara_core.providers import build_chat_payload
+
+        self.save_first()
+        before = self.env.read_bytes()
+        request = ApiConfigRequest(
+            provider="deepseek", api_key="fake-deepseek-key", model="deepseek-flash",
+            base_url="https://api.deepseek.com",
+        )
+        payload = {"choices": [{"message": {"content": "OK"}, "finish_reason": "stop"}]}
+        with patch.object(llm.urllib.request, "urlopen", return_value=io.BytesIO(json.dumps(payload).encode())) as upstream:
+            result = routes.test_config(request)
+            sent = upstream.call_args.args[0]
+            body = json.loads(sent.data)
+            self.assertTrue(result["success"])
+            self.assertEqual(sent.full_url, "https://api.deepseek.com/chat/completions")
+            self.assertEqual(body["model"], "deepseek-flash")
+            self.assertEqual(body["thinking"], {"type": "disabled"})
+            self.assertEqual(body["max_tokens"], 256)
+            self.assertEqual(body["messages"], [
+                {"role": "system", "content": "Reply with exactly OK."},
+                {"role": "user", "content": "Connection test"},
+            ])
+        self.assertEqual(self.env.read_bytes(), before)
+        self.assertEqual(config.resolve_provider().provider, "openai")
+        regular = build_chat_payload("deepseek-flash", "Say hello.", "Hello.", 0.1, 2048, "deepseek")
+        self.assertNotIn("thinking", regular)
+        self.assertEqual(regular["max_tokens"], 2048)
+
     def test_route_crud_and_connection_test_do_not_expose_keys(self):
         from backend.api import routes
         from backend.schemas import ApiConfigRequest

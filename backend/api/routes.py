@@ -1,8 +1,11 @@
+import asyncio
+import json
+from threading import Event
 from time import perf_counter
 from urllib.parse import quote
 
 from fastapi import APIRouter, UploadFile, File, Query, HTTPException
-from fastapi.responses import JSONResponse, Response
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from fastapi.concurrency import run_in_threadpool
 
 from backend.schemas import (
@@ -23,6 +26,9 @@ from backend.services.diagram_document import extract_diagram_document, MAX_DIAG
 from backend import rag as knowledge
 from backend.rag.embeddings import encode_query, vector_literal
 from backend.services import asset_request_status
+from backend.api.architecture import project_items
+from backend.services.architecture_impact import annotate_run
+from backend.services.architecture_versions import ArchitectureVersionManager
 from backend.services.asset_import import parse_assets_with_ai
 from backend.core.database import is_database_configured
 from tara_core.config import (
@@ -223,7 +229,10 @@ def test_config(request: ApiConfigRequest):
                 use_env_key=request.use_env_key,
             )
         started = perf_counter()
-        answer = call_llm_with_info(info, "Reply with exactly OK.", "Connection test", temperature=0, max_tokens=8)
+        answer = call_llm_with_info(
+            info, "Reply with exactly OK.", "Connection test",
+            temperature=0, max_tokens=256, connection_test=True,
+        )
         if not answer.strip():
             raise LLMError("The model returned an empty answer.", 502)
         return {
@@ -314,6 +323,9 @@ async def get_run_detail(run_id: str):
     run = await get_run(run_id)
     if run is None:
         return JSONResponse(status_code=404, content={"success": False, "message": "Run not found"})
+    manager = ArchitectureVersionManager()
+    with manager.db() as conn:
+        annotate_run(conn, manager, run)
     return {"success": True, "run": run}
 
 
@@ -335,6 +347,35 @@ async def create_run_route(payload: dict):
     if run_id is None:
         return JSONResponse(status_code=503, content={"success": False, "message": "Database not available"})
     return {"success": True, "runId": run_id}
+
+
+@router.post("/runs/{run_id}/item-definition")
+async def save_run_items(run_id: str, payload: dict):
+    items = payload.get("items")
+    description = payload.get("systemDescription")
+    if not isinstance(items, list) or not isinstance(description, str) or not description.strip():
+        raise HTTPException(422, "Invalid item definition")
+    for item in items:
+        if not isinstance(item, dict) or not isinstance(item.get("functions"), list) or any(
+            not isinstance(item.get(field), str) for field in ("itemId", "itemName", "description")
+        ):
+            raise HTTPException(422, "Invalid item")
+        for function in item["functions"]:
+            if not isinstance(function, dict) or any(
+                not isinstance(function.get(field), str) for field in ("functionId", "functionName", "description")
+            ):
+                raise HTTPException(422, "Invalid item function")
+    if await get_run(run_id) is None:
+        raise HTTPException(404, "Run not found")
+    result = {
+        "items": items, "itemDefinition": description, "systemDescription": description,
+        "itemCount": len(items), "totalFunctions": sum(len(item["functions"]) for item in items),
+    }
+    if payload.get("fromDiagram") is True:
+        result["source"] = "architecture_diagram"
+    if not await save_step_result(run_id, 1, "item_definition", result):
+        raise HTTPException(503, "Database not available")
+    return {"success": True}
 
 
 @router.post("/runs/{run_id}/complete")
@@ -501,6 +542,22 @@ async def extract_diagram_item_definition(request: DiagramItemDefinitionRequest)
     return result
 
 
+@router.post("/diagram-assets")
+async def diagram_assets(request: DiagramItemDefinitionRequest):
+    payload = to_payload(request)
+    if payload.get("runId"):
+        saved = await get_run(payload["runId"])
+        for step in (saved or {}).get("steps", []):
+            previous = step["result_data"]
+            if step["step_number"] == 2 and previous.get("assets"):
+                return {"success": True, "systemDescription": previous.get("systemDescription", ""),
+                        "assets": previous["assets"], "preserved": True}
+    result = run_service(services.assets_from_architecture, payload)
+    if isinstance(result, dict) and result.get("success"):
+        await _maybe_save_step(payload.get("runId"), 2, "assets", result)
+    return result
+
+
 @router.post("/preview-asset-inventory")
 async def preview_asset_inventory_route(request: AssetInventoryPreviewRequest):
     # Read-only preview: deliberately no runId, RAG, or step persistence.
@@ -576,29 +633,81 @@ def structure_docx(request: StructureDocxRequest):
     return run_service(services.structure_docx, to_payload(request))
 
 
+def diagram_progress_response(service, payload):
+    """Send each completed event on the same connection as its final diagram."""
+    async def events():
+        queue = asyncio.Queue()
+        loop = asyncio.get_running_loop()
+        stopped = Event()
+
+        def report(kind, text):
+            if stopped.is_set():
+                raise RuntimeError("画板请求已关闭")
+            loop.call_soon_threadsafe(queue.put_nowait, {"type": "progress", "kind": kind, "text": text})
+
+        async def produce():
+            try:
+                if "extractedText" in payload:
+                    report("ok", f"文档读取完成，提取到 {len(payload['extractedText'])} 个字符。")
+                result = await run_in_threadpool(service, payload, report=report)
+                if result.get("success") is False:
+                    await queue.put({"type": "error", "message": result["message"]})
+                else:
+                    await queue.put({"type": "result", "result": result})
+            except Exception as exc:
+                await queue.put({"type": "error", "message": str(exc)})
+
+        worker = asyncio.create_task(produce())
+        try:
+            while True:
+                try:
+                    event = await asyncio.wait_for(queue.get(), timeout=15)
+                except asyncio.TimeoutError:
+                    # An empty NDJSON line keeps the browser/proxy connection open
+                    # while the upstream request is still waiting.
+                    yield "\n"
+                    continue
+                yield json.dumps(event, ensure_ascii=False) + "\n"
+                if event["type"] != "progress":
+                    break
+        finally:
+            stopped.set()
+            worker.cancel()
+            await asyncio.gather(worker, return_exceptions=True)
+
+    return StreamingResponse(events(), media_type="application/x-ndjson",
+                             headers={"Cache-Control": "no-store, no-transform", "X-Accel-Buffering": "no"})
+
+
 @router.post("/generate-diagram")
-async def generate_diagram_route(request: DiagramRequest):
+async def generate_diagram_route(request: DiagramRequest, progress: bool = False):
     """AI draws an ISO/SAE 21434 architecture image.
 
     Accepts a natural-language description (and optionally the current semantic
     ArchModel for a modify round-trip) and returns a normalized ArchModel which the
     frontend auto-layouts and renders as a standards vector image.
     """
-    return await run_in_threadpool(run_service, services.generate_diagram, to_payload(request))
+    payload = to_payload(request)
+    if payload.get("runId"):
+        payload["projectItems"] = await project_items(payload["runId"])
+    if progress:
+        return diagram_progress_response(services.generate_diagram, payload)
+    return await run_in_threadpool(run_service, services.generate_diagram, payload)
 
 
 @router.post("/generate-diagram-from-document")
-async def generate_diagram_from_document(file: UploadFile = File(...)):
+async def generate_diagram_from_document(file: UploadFile = File(...), progress: bool = False, runId: str | None = None):
     """Extract the document and generate an editable, documented architecture."""
     try:
         content = await file.read(MAX_DIAGRAM_FILE_BYTES + 1)
         filename = file.filename or "uploaded"
         extracted_text = await run_in_threadpool(extract_diagram_document, filename, content)
-        return await run_in_threadpool(
-            run_service,
-            services.generate_document_diagram,
-            {"filename": filename, "extractedText": extracted_text},
-        )
+        payload = {"filename": filename, "extractedText": extracted_text}
+        if runId:
+            payload["projectItems"] = await project_items(runId)
+        if progress:
+            return diagram_progress_response(services.generate_document_diagram, payload)
+        return await run_in_threadpool(run_service, services.generate_document_diagram, payload)
     finally:
         await file.close()
 

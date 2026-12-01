@@ -44,31 +44,34 @@ class DiagramDocumentTests(unittest.TestCase):
                     extract_diagram_document(name, content)
                 self.assertEqual(error.exception.status_code, code)
 
-    @patch("tara_core.services.call_llm")
-    def test_ai_model(self, llm):
-        llm.return_value = json.dumps({
-            "item": {"id": "item-1", "name": "Temperature display"},
-            "components": [
-                {"id": "sensor", "name": "Sensor", "category": "hardware"},
-                {"id": "display", "name": "Display", "category": "hardware"},
-            ],
-            "services": [{"id": "displaying", "componentId": "display", "name": "Display temperature"}],
-            "flows": [{"id": "f1", "label": "Readings", "source": {"kind": "component", "id": "sensor"}, "target": {"kind": "component", "id": "display"}}],
-        })
-        text = "The sensor supplies temperature readings to the display."
+    @patch("tara_core.architecture.resolve_provider", return_value=None)
+    @patch("tara_core.architecture.call_llm")
+    def test_ai_model(self, llm, _provider):
+        def respond(_system, prompt, *args, stream_schema, **kwargs):
+            context = json.loads(prompt.split("\n输入资料\n")[1])
+            if stream_schema == "systems":
+                return json.dumps({"item_name": "Temperature display", "systems": [{"id":"S01","name":"Display"}]})
+            if stream_schema == "nodes":
+                domain = context["system"]["id"]
+                nodes = [] if domain == "S00" else [
+                    {"key":"sensor","label":"Sensor","category":"hardware","type":"sensor"},
+                    {"key":"can","label":"CAN","category":"bus","type":"can"}]
+                return json.dumps({"system_id": domain, "nodes": nodes})
+            return json.dumps({"edges":[{"source":"sensor","target":"can","direction":"single","data_flow":"Readings"}]})
+        llm.side_effect = respond
+        text = "Sensor sends readings over CAN."
         result = generate_document_diagram({"filename": "spec.txt", "extractedText": text})
         self.assertTrue(result["success"])
         self.assertEqual(result["counts"]["components"], 2)
-        self.assertEqual(result["counts"]["services"], 1)
         self.assertEqual(result["counts"]["flows"], 1)
         self.assertEqual(result["source"]["charCount"], len(text))
-        self.assertIn(text, llm.call_args.args[1])
+        self.assertIn(text, llm.call_args_list[0].args[1])
 
-    @patch("tara_core.services.call_llm", return_value='{"components":[]}')
-    def test_no_components(self, _llm):
+    @patch("tara_core.architecture.resolve_provider", return_value=None)
+    @patch("tara_core.architecture.call_llm", side_effect=['{"systems":[]}', '{"system_id":"S00","nodes":[]}'])
+    def test_no_components(self, _llm, _provider):
         result = generate_document_diagram({"filename": "spec.txt", "extractedText": "No system described."})
         self.assertFalse(result["success"])
-
 
 
 class DiagramDocumentRouteTests(unittest.TestCase):
@@ -100,8 +103,8 @@ class DiagramDocumentRouteTests(unittest.TestCase):
             raise AssertionError("Unexpected suspension")
 
         with patch("backend.api.routes.run_in_threadpool", side_effect=inline_worker), patch(
-            "tara_core.services.call_llm", return_value='{"components":[{"id":"sensor","name":"Sensor"}]}'
-        ) as llm:
+            "tara_core.architecture.call_llm", side_effect=['{"systems":[]}', '{"system_id":"S00","nodes":[{"key":"tool","label":"Tool","type":"device"}]}']
+        ) as llm, patch("tara_core.architecture.resolve_provider", return_value=None):
             upload = InMemoryUpload("system.txt", b"Sensor provides readings.")
             result = run_inline(generate_diagram_from_document(upload))
             self.assertEqual(result["counts"]["components"], 1)
@@ -112,7 +115,7 @@ class DiagramDocumentRouteTests(unittest.TestCase):
                 run_inline(generate_diagram_from_document(invalid))
             self.assertEqual(error.exception.status_code, 415)
             self.assertTrue(invalid.content.closed)
-            self.assertEqual(llm.call_count, 1)
+            self.assertEqual(llm.call_count, 2)
 
 
 if __name__ == "__main__":

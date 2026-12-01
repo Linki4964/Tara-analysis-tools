@@ -807,6 +807,29 @@ button:disabled {
   border: 1px solid rgba(37, 99, 235, 0.18);
 }
 
+.item-def-card-header > svg {
+  margin-inline-start: auto;
+}
+
+.item-def-card-toggle {
+  width: 100%;
+  text-align: left;
+  cursor: pointer;
+}
+
+.item-def-card-toggle:not(:disabled):hover {
+  border-color: var(--accent);
+}
+
+.item-def-card-toggle:disabled {
+  cursor: default;
+}
+
+.item-def-card-toggle .item-def-card-header {
+  align-items: center;
+  margin-bottom: 0;
+}
+
 .item-def-card-name {
   color: var(--text-primary);
   font-weight: 800;
@@ -3538,19 +3561,6 @@ button:disabled {
 }
 
 /* Bottom AI chat bar (reference style: chips + pill input) */
-.diagram-chat-wrap {
-  position: absolute;
-  left: 50%;
-  transform: translateX(-50%);
-  bottom: 16px;
-  z-index: 10;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  gap: 8px;
-  width: min(680px, calc(100% - 320px));
-}
-
 .diagram-chat-chips {
   display: flex;
   flex-wrap: wrap;
@@ -3596,11 +3606,6 @@ button:disabled {
 .diagram-chat:focus-within {
   border-color: var(--accent);
   box-shadow: 0 0 0 4px rgba(37, 99, 235, 0.15), 0 10px 32px rgba(15, 23, 42, 0.16);
-}
-
-.diagram-chat-icon {
-  color: var(--accent);
-  flex-shrink: 0;
 }
 
 .diagram-chat-input {
@@ -3851,10 +3856,6 @@ button:disabled {
   z-index: 8;
   overflow: hidden;
   animation: diagram-pop-fade 0.2s ease-out;
-}
-
-.diagram-agentlog--collapsed {
-  width: auto;
 }
 
 .diagram-agentlog-head {
@@ -4526,11 +4527,6 @@ button:disabled {
   padding: 0 10px 14px;
 }
 
-/* Chat floats over the canvas; a comfortable fixed-ish width, no panel reservation */
-.diagram-chat-wrap {
-  width: min(640px, calc(100% - 24px));
-}
-
 /* ---------- panel inner widgets ---------- */
 
 .arch-panel-inner {
@@ -4992,7 +4988,6 @@ button:disabled {
   .diagram-navbar .arch-count-pill { display: none; }
   .diagram-navbar-iconbtn { width: 29px; height: 29px; }
   .diagram-navbar-next { padding-inline: 9px; margin-left: 0; }
-  .diagram-agentlog { width: min(210px, 35%); }
 }
 
 .diagram-agentlog-actions {
@@ -5097,3 +5092,332 @@ button:disabled {
 .item-recognition-function > span { margin-left: 6px; color: var(--text-muted); font-size: 10px; }
 .item-recognition-function > p { margin-top: 4px; }
 .item-recognition-footer { border-top: 1px solid var(--border-color); padding: 12px 16px; font-size: 12px; line-height: 1.5; color: var(--text-muted); flex-shrink: 0; }
+
+.architecture-domain, .architecture-component {
+  box-sizing: border-box;
+  width: 100%;
+  height: 100%;
+  border-radius: 8px;
+}
+.architecture-domain { border: 1px dashed #a1a1aa; background: rgb(241 245 249 / 35%); padding: 10px 16px; }
+.architecture-component {
+  position: relative; display: flex; flex-direction: column; align-items: center; justify-content: center;
+  background: white; border: 1.5px solid #475569; color: #1e293b; font-size: 14px;
+}
+.architecture-component.is-orphan { border: 2px dashed #171717; }
+.architecture-component small { font-size: 11px; color: #92400e; }
+.architecture-component.is-highlighted, .react-flow__node.selected > .architecture-component,
+.react-flow__node.selected > .architecture-domain { outline: 2px solid #2563eb; outline-offset: 2px; }
+
+.architecture-vehicle { box-sizing: border-box; width: 100%; height: 100%; border: 2px dashed #171717; border-radius: 10px; padding: 10px 14px; }
+.architecture-vehicle strong, .architecture-item-badge { display: inline-block; border-radius: 999px; color: white; background: #171717; }
+.architecture-vehicle strong { padding: 3px 12px; font-size: 14px; }
+.architecture-component.is-target-item { border: 2px solid #171717; }
+.architecture-item-badge { position: absolute; right: 6px; top: -10px; padding: 2px 7px; font-size: 10px; white-space: nowrap; }
+.architecture-legend { display: grid; gap: 4px; background: white; border: 1px solid #d4d4d8; border-radius: 6px; padding: 8px 10px; color: #27272a; font-size: 11px; pointer-events: none; }
+.architecture-legend span { display: flex; gap: 8px; align-items: center; }
+.architecture-legend i { width: 24px; border-top: 2px solid #171717; }
+.architecture-legend .vehicle { border-top: 2px dashed #171717; }
+.architecture-legend .domain { border-top: 1px dashed #a1a1aa; }
+.architecture-legend .orphan { border-top: 1px dashed #171717; }
+.architecture-edge-label { position: absolute; z-index: 1; max-width: 110px; box-sizing: border-box; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; border-radius: 4px; padding: 1px 4px; background: white; color: #27272a; font-size: 11px; pointer-events: all; }
+
+.architecture-flow .react-flow__edgelabel-renderer { z-index: 1003; }
+
+.diagram-model-log { margin: 5px 0; font-size: 12px; line-height: 1.5; color: #475569; border: 1px solid #dbe5f2; border-radius: 7px; background: #f8fafc; overflow-wrap: anywhere; }
+.diagram-model-log summary { cursor: pointer; padding: 6px 8px; color: #334155; }
+.diagram-model-log summary span { font-weight: 600; }
+.diagram-model-log summary small { display: block; color: #2563eb; font-size: 11px; padding-left: 12px; }
+.diagram-model-log-detail { padding: 6px 8px; border-top: 1px solid #e2e8f0; white-space: pre-wrap; font-size: 11px; }
+
+.architecture-component.is-assessment-role { background: #f1f5f9; border: 1px solid #94a3b8; color: #475569; }
+.architecture-component.is-assessment-role small { color: #64748b; }
+.architecture-component.is-assessment-role .react-flow__handle { opacity: 0; pointer-events: none; }
+.architecture-legend .role { border: 1px solid #94a3b8; background: #f1f5f9; height: 8px; }
+
+.diagram-node-provenance { margin: 6px 0 9px; padding: 7px 5px; border: 1px solid #e2e8f0; border-radius: 6px; font-size: 11px; color: #475569; }
+.diagram-node-provenance strong { color: #334155; }
+.diagram-node-provenance dl { margin: 5px 0 0; }
+.diagram-node-provenance dt { color: #64748b; }
+.diagram-node-provenance dd { margin: 0 0 4px; font-weight: 600; }
+.diagram-node-provenance dd:last-child { margin-bottom: 0; }
+
+.arch-revision-panel { position:absolute; z-index:25; top:60px; right:18px; width:min(410px,85%); max-height:70%; overflow:auto; padding:14px; background:white; color:#172033; border:1px solid #cbd5e1; border-radius:10px; box-shadow:0 6px 24px #12223826; font-size:13px }
+.arch-revision-panel header,.arch-revision-panel footer { display:flex; align-items:center; justify-content:space-between; gap:8px }
+.arch-revision-panel button { border:1px solid #cbd5e1; border-radius:5px; background:white; padding:4px 8px; margin:4px; cursor:pointer }
+.arch-revision-panel article { overflow-wrap:anywhere; white-space:pre-wrap }
+.arch-op {padding:8px; margin:6px 0; border-left:3px solid}
+.arch-op small,.diagram-node-provenance label {display:block}
+.arch-op-add {background:#ecfdf5;border-color:#15803d}
+.arch-op-update {background:#fef9c3;border-color:#a16207}
+.arch-op-remove {background:#fee2e2;border-color:#b91c1c}
+
+/* AI 架构助手 */
+.diagram-agentlog {
+  --assistant-bg: #fff;
+  --assistant-surface: #f1f4f8;
+  --assistant-border: #dce2ea;
+  --assistant-text: #1e293b;
+  --assistant-muted: #64748b;
+  bottom: 12px;
+  width: min(370px, calc(100% - 24px));
+  max-height: none;
+  background: var(--assistant-bg);
+  color: var(--assistant-text);
+  border-color: var(--assistant-border);
+  border-radius: 22px;
+  z-index: 10;
+}
+
+.diagram-agentlog-head {
+  padding: 12px 14px;
+  background: transparent;
+  border: 0;
+}
+
+.diagram-agentlog-title,
+.diagram-agentlog-title svg {
+  color: var(--assistant-text);
+}
+
+.diagram-agentlog .diagram-agentlog-close,
+.diagram-agentlog-empty {
+  color: var(--assistant-muted);
+}
+
+.diagram-agentlog .diagram-agentlog-close:hover {
+  background: var(--assistant-surface);
+  color: var(--assistant-text);
+}
+
+.diagram-agentlog-body {
+  flex: 1;
+  min-height: 0;
+  gap: 10px;
+  padding: 4px 12px 12px;
+  overscroll-behavior: contain;
+  scrollbar-color: var(--assistant-border) transparent;
+}
+
+.diagram-agentlog .diagram-agentlog-line {
+  color: var(--assistant-text);
+}
+
+.diagram-agentlog .diagram-agentlog-line--think {
+  color: var(--assistant-muted);
+}
+
+.diagram-agentlog .diagram-agentlog-line--err,
+.diagram-agentlog .diagram-agentlog-line--err .diagram-agentlog-dot {
+  color: #b42318;
+}
+
+.diagram-agentlog .diagram-agentlog-line--user {
+  align-self: flex-end;
+  max-width: 88%;
+  padding: 10px 12px;
+  border-radius: 16px;
+  background: var(--assistant-surface);
+}
+
+.diagram-agentlog .diagram-agentlog-line--user .diagram-agentlog-text {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.diagram-agentlog-body .diagram-agentlog-text {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.diagram-chat-wrap {
+  position: relative;
+}
+
+.diagram-review-anchor .arch-revision-panel {
+  top: auto;
+  bottom: calc(100% - 4px);
+  right: 11px;
+  width: min(320px, calc(100% - 22px));
+  max-height: min(260px, 30vh);
+  padding: 10px;
+  overflow-wrap: anywhere;
+  overscroll-behavior: contain;
+}
+
+.diagram-agentlog .diagram-model-log {
+  background: var(--assistant-surface);
+  border-color: var(--assistant-border);
+  border-radius: 14px;
+  color: var(--assistant-text);
+}
+
+.diagram-agentlog .diagram-model-log summary {
+  color: inherit;
+}
+
+.diagram-agentlog .diagram-model-log summary small {
+  color: #2459a8;
+}
+
+.diagram-agentlog .diagram-model-log-detail {
+  border-color: var(--assistant-border);
+}
+
+.diagram-agentlog-actions,
+.diagram-chat-wrap {
+  flex-shrink: 0;
+  padding: 0 11px 11px;
+}
+
+.diagram-agentlog-actions {
+  background: transparent;
+  border: 0;
+}
+
+.diagram-chat-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.diagram-agentlog .diagram-chat-chips {
+  justify-content: flex-start;
+}
+
+.diagram-agentlog .diagram-chat-chip {
+  border-color: transparent;
+  background: var(--assistant-surface);
+  box-shadow: none;
+  color: var(--assistant-text);
+  white-space: normal;
+  text-align: left;
+}
+
+.diagram-agentlog .diagram-chat-chip:hover:not(:disabled) {
+  border-color: var(--assistant-muted);
+}
+
+.diagram-agentlog .diagram-chat {
+  display: block;
+  padding: 8px 12px;
+  border-color: var(--assistant-border);
+  border-radius: 16px;
+  background: #fff;
+  box-shadow: none;
+}
+
+.diagram-agentlog .diagram-chat:focus-within {
+  border-color: var(--assistant-muted);
+}
+
+.diagram-agentlog .diagram-chat-input {
+  display: block;
+  width: 100%;
+  resize: none;
+  color: var(--assistant-text);
+  font: inherit;
+  font-size: 14px;
+}
+
+.diagram-agentlog .diagram-chat-input::placeholder {
+  color: var(--assistant-muted);
+}
+
+.diagram-chat-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.diagram-agentlog .diagram-chat-upload,
+.diagram-agentlog .diagram-upload-status {
+  background: var(--assistant-surface);
+  border-color: var(--assistant-border);
+  color: var(--assistant-text);
+}
+
+.diagram-agentlog .diagram-upload-status small {
+  color: var(--assistant-muted);
+}
+
+.diagram-agentlog-reopen {
+  background: #fff;
+  border-color: #dce2ea;
+  color: #1e293b;
+}
+
+.diagram-agentlog-reopen:hover {
+  color: var(--accent);
+}
+
+@media (max-width: 640px) {
+  .diagram-agentlog {
+    bottom: auto;
+    height: clamp(220px, 55%, 460px);
+  }
+}
+
+/* Asset identification */
+.step-panel.asset-identification {
+  display: grid;
+  grid-template-columns: clamp(180px, 21vw, 340px) minmax(0, 1.35fr) minmax(0, 1fr);
+  min-height: 0;
+}
+
+.asset-identification-actions {
+  width: auto;
+  min-width: 0;
+}
+
+.asset-identification-items {
+  border-inline-end: 1px solid var(--border-color);
+}
+
+.asset-identification .panel-header {
+  min-height: 78px;
+}
+
+.asset-identification .asset-review-drawer {
+  position: relative;
+  inset: auto;
+  width: 100%;
+  height: auto;
+  flex: 1;
+  min-height: 0;
+  border-inline-start: 0;
+}
+
+.asset-identification-review {
+  align-self: flex-start;
+  margin: 12px 24px 0;
+}
+
+.asset-identification-items .item-def-functions {
+  margin-block-end: 0;
+  padding-inline-start: 24px;
+}
+
+@media (max-width: 760px) {
+  .step-panel.asset-identification {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto minmax(220px, 1fr) minmax(300px, 1fr);
+    overflow-y: auto;
+  }
+
+  .asset-identification .panel-right {
+    min-height: 0;
+  }
+
+  .asset-identification-items {
+    border-inline-end: 0;
+    border-bottom: 1px solid var(--border-color);
+  }
+}
+
+.diagram-connectivity { max-height: 38%; overflow: auto; padding: 8px 12px; display: grid; gap: 6px; font-size: 12px; border-top: 1px solid var(--assistant-border); }
+.diagram-connectivity label { display: grid; gap: 3px; }
+.diagram-connectivity select, .diagram-connectivity textarea { width: 100%; min-width: 0; }
+.diagram-connectivity button { text-align: left; padding: 5px 8px; border: 1px solid var(--assistant-border); border-radius: 6px; background: var(--assistant-surface); }
+.diagram-connectivity fieldset { min-width: 0; }

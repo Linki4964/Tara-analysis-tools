@@ -66,6 +66,18 @@ class LLMTimeoutTests(unittest.TestCase):
         self.assertEqual(raised.exception.status_code,504)
         self.assertIn("已收到流式数据",str(raised.exception))
 
+    def test_skeleton_timeout_is_bounded_and_classifies_response_start(self):
+        os.environ["TARA_LLM_TIMEOUT_SECONDS"] = "300"
+        os.environ["TARA_DIAGRAM_SKELETON_TIMEOUT_SECONDS"] = "90"
+        self.urlopen.side_effect = TimeoutError("Read timed out")
+        with self.assertRaises(llm.LLMResponseStartTimeout) as raised:
+            llm._post_json("https://example.invalid", {}, {"stream": True}, stream_schema="systems")
+        self.assertEqual(raised.exception.status_code, 504)
+        self.assertIn("TARA_DIAGRAM_SKELETON_TIMEOUT_SECONDS", str(raised.exception))
+        self.assertEqual(self.urlopen.call_args.kwargs["timeout"], 90)
+        os.environ["TARA_LLM_TIMEOUT_SECONDS"] = "40"
+        self.assertEqual(llm.skeleton_timeout_seconds(), 40)
+
     def test_auth_error_still_reported(self):
         self.urlopen.side_effect = urllib.error.HTTPError(
             "https://example.invalid", 401, "Unauthorized", {},

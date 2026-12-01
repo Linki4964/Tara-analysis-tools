@@ -21,7 +21,14 @@ export async function arrangeWithElk(shapes: DrawShape[]): Promise<DrawShape[]> 
   const root = '__layout_root__';
   const byId = new Map(nodes.map(s => [s.id, s]));
   const frames = nodes.filter(isFrame).sort((a, b) => area(a) - area(b));
+  function explicitParent(s: DrawShape) {
+    const owner = s.parentId && byId.get(s.parentId);
+    if (owner && ((s.flowType === 'component' && owner.flowType === 'domain') ||
+                  ((s.flowType === 'domain' || s.flowType === 'system_boundary') && owner.flowType === 'system_boundary'))) return owner.id;
+    return root;
+  }
   const parent = new Map(nodes.map(s => [s.id,
+    s.flowType ? explicitParent(s) :
     frames.find(f => f.id !== s.id && area(f) > area(s) && inside(f, s))?.id ?? root
   ]));
   const children = new Map<string, DrawShape[]>();

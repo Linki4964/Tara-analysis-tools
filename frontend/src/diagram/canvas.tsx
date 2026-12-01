@@ -34,6 +34,7 @@ import {
   TOOL_STYLE,
   FONT_FAMILY,
   arrowPolylinePoints,
+  roundedOrthogonalPath,
   contentBounds,
   edgeLabels,
   boundaryTitleBounds,
@@ -81,40 +82,11 @@ function arrowHeadPts(x: number, y: number, dx: number, dy: number): string {
   return `${r(x)},${r(y)} ${r(bx + px)},${r(by + py)} ${r(bx - px)},${r(by - py)}`;
 }
 
-function roundedOrthogonalPath(points: Array<{ x: number; y: number }>, radius = 8): string {
-  if (points.length < 2) return '';
-  const clean = points.filter((point, index) => index === 0 || point.x !== points[index - 1].x || point.y !== points[index - 1].y);
-  let path = `M ${clean[0].x} ${clean[0].y}`;
-  for (let index = 1; index < clean.length - 1; index++) {
-    const previous = clean[index - 1];
-    const corner = clean[index];
-    const next = clean[index + 1];
-    const inLength = Math.hypot(corner.x - previous.x, corner.y - previous.y);
-    const outLength = Math.hypot(next.x - corner.x, next.y - corner.y);
-    const cross = (corner.x - previous.x) * (next.y - corner.y) - (corner.y - previous.y) * (next.x - corner.x);
-    if (inLength < 0.01 || outLength < 0.01 || Math.abs(cross) < 0.01) {
-      path += ` L ${corner.x} ${corner.y}`;
-      continue;
-    }
-    const r = Math.min(radius, inLength / 2, outLength / 2);
-    const entry = {
-      x: corner.x - ((corner.x - previous.x) / inLength) * r,
-      y: corner.y - ((corner.y - previous.y) / inLength) * r,
-    };
-    const exit = {
-      x: corner.x + ((next.x - corner.x) / outLength) * r,
-      y: corner.y + ((next.y - corner.y) / outLength) * r,
-    };
-    path += ` L ${entry.x} ${entry.y} Q ${corner.x} ${corner.y} ${exit.x} ${exit.y}`;
-  }
-  const last = clean[clean.length - 1];
-  return `${path} L ${last.x} ${last.y}`;
-}
-
 /** Keep labels above every connector, including in the exported SVG. */
 function EdgeLabelGlyph({ s, label }: { s: DrawShape; label: EdgeLabel }) {
   return (
     <g data-edge-label={s.id}>
+      <title>{s.text}</title>
       <rect x={label.x} y={label.y} width={label.w} height={label.h} rx={4} fill="#ffffff" />
       <text x={label.x + label.w / 2} y={label.y + 2 + label.font}
         textAnchor="middle" fontFamily={FONT_FAMILY} fontSize={label.font} fill={s.color || s.stroke}>
@@ -171,13 +143,16 @@ function ShapeGlyph({ s }: { s: DrawShape }) {
   /* --- solid / dashed rectangle ---------------------------------- */
   const rx = 6;
   if (s.kind === 'rect' || s.kind === 'dashedRect') {
+    const vehicle = s.flowType === 'system_boundary';
+    const role = s.flowType === 'component' && s.isAssessmentRole;
+    const orphan = s.flowType === 'component' && s.orphan && !s.isTargetItem && !role;
     const dashed = s.kind === 'dashedRect' || s.dashed;
     return (
       <g>
         <rect
           x={x} y={y} width={w} height={h} rx={rx}
-          fill={s.fill} stroke={s.stroke} strokeWidth={s.strokeWidth}
-          strokeDasharray={dashed ? '8 5' : undefined}
+          fill={role ? "#f1f5f9" : s.fill} stroke={orphan ? "#171717" : s.stroke} strokeWidth={orphan ? 2 : s.strokeWidth}
+          strokeDasharray={orphan || dashed ? '8 5' : undefined}
         />
         {s.headerFill && (
           <>
@@ -202,9 +177,9 @@ function ShapeGlyph({ s }: { s: DrawShape }) {
           const title = boundaryTitleBounds(s)!;
           return (
             <g>
-              <rect x={title.x} y={title.y} width={title.w} height={title.h} rx={4} fill="#ffffff" />
+              <rect x={title.x} y={title.y} width={title.w} height={title.h} rx={vehicle ? title.h / 2 : 4} fill={vehicle ? "#171717" : "#ffffff"} />
               <text x={title.x + 6} y={title.y + 2 + s.fontSize} fontFamily={FONT_FAMILY}
-                fontSize={s.fontSize} fill={s.color}>
+                fontSize={s.fontSize} fill={vehicle ? "#ffffff" : s.color}>
                 {text.split('\n').map((line, i) => (
                   <tspan key={i} x={title.x + 6} dy={i === 0 ? 0 : s.fontSize * 1.25}>{line}</tspan>
                 ))}
@@ -212,10 +187,16 @@ function ShapeGlyph({ s }: { s: DrawShape }) {
             </g>
           );
         })()}
+        {s.isTargetItem && <g>
+          <rect x={x + w - 90} y={y - 8} width={84} height={17} rx={8} fill="#171717" />
+          <text x={x + w - 48} y={y + 4} textAnchor="middle" fontFamily={FONT_FAMILY}
+            fontSize={10} fill="#fff">分析对象 (Item)</text>
+        </g>}
         {!dashed && !s.headerFill && text && (() => {
           const lines = text.split('\n');
           const lineHeight = (s.fontSize || 13) * 1.25;
-          const firstY = y + h / 2 - ((lines.length - 1) * lineHeight) / 2;
+          const note = role ? '外部威胁角色' : orphan && s.isBoundaryInterface ? '接口归属/通信待确认' : '';
+          const firstY = y + h / 2 - ((lines.length - 1) * lineHeight) / 2 - (note ? 8 : 0);
           return (
             <text
               x={x + w / 2}
@@ -229,6 +210,7 @@ function ShapeGlyph({ s }: { s: DrawShape }) {
               {lines.map((line, index) => (
                 <tspan key={index} x={x + w / 2} dy={index === 0 ? 0 : lineHeight}>{line}</tspan>
               ))}
+              {note && <tspan x={x + w / 2} dy={16} fontSize={10} fill="#64748b">{note}</tspan>}
             </text>
           );
         })()}
@@ -241,7 +223,7 @@ function ShapeGlyph({ s }: { s: DrawShape }) {
     <ellipse
       cx={x + w / 2} cy={y + h / 2}
       rx={Math.max(0.5, w / 2)} ry={Math.max(0.5, h / 2)}
-      fill={s.fill} stroke={s.stroke} strokeWidth={s.strokeWidth}
+      fill={s.fill} stroke={s.orphan ? "#b45309" : s.stroke} strokeWidth={s.orphan ? 2.5 : s.strokeWidth}
       strokeDasharray={s.dashed ? '8 5' : undefined}
     />
   );
@@ -260,6 +242,7 @@ export interface ContextOpen {
 }
 
 export interface DrawCanvasProps {
+  reservedIds?: ReadonlySet<string>;
   shapes: DrawShape[];
   tool: ToolId;
   zoom: number;
@@ -314,7 +297,7 @@ const isArrowTool = (t: ToolId) => t === 'arrowSingle' || t === 'arrowDouble';
 type DrawToolStyle = ToolStyle;
 
 export default function DrawCanvas({
-  shapes,
+  shapes, reservedIds,
   tool,
   zoom,
   pan,
@@ -374,8 +357,8 @@ export default function DrawCanvas({
   }, []);
 
   useEffect(() => {
-    idGenRef.current = makeShapeIdFactory(workRef.current);
-  }, [workRef.current.length, workRef]);
+    idGenRef.current = makeShapeIdFactory(workRef.current, reservedIds);
+  }, [shapes, reservedIds]);
 
   // Endpoints of attached arrows are always re-derived from their anchors.
   const setWorkBoth = (next: DrawShape[]) => {

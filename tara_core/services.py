@@ -1,8 +1,10 @@
+import asyncio
 import re
+from .architecture import extract_graph
 from uuid import uuid4
 
 from .json_utils import parse_json_from_llm
-from .llm import call_llm, diagram_stream_enabled
+from .llm import LLMOutputLimitError, call_llm, diagram_stream_enabled
 from .prompts.assets import build_asset_prompt
 from .prompts.attack_paths import build_attack_path_prompt
 from .prompts.diagram import (
@@ -37,7 +39,17 @@ def extract_item_definition(payload, *, diagram_stream: bool = False, diagram_in
     else:
         system_prompt, user_prompt = build_item_definition_prompts(extracted_text, filename)
     stream_options = {"stream": True, "stream_schema": "items"} if diagram_stream else {}
-    result_text = call_llm(system_prompt, user_prompt, 0.2, 4096, **stream_options)
+    try:
+        result_text = call_llm(system_prompt, user_prompt, 0.2, 4096, **stream_options)
+    except LLMOutputLimitError:
+        if not diagram_input:
+            raise
+        compact_prompt = (
+            "重试要求：保留画板中所有相关项的名称和明确标注的功能名称。"
+            "描述每项最多一个短句，缺少依据时留空。"
+            "不要重复列条目，系统概述不超过两句。直接输出完整 JSON。\n"
+        ) + user_prompt
+        result_text = call_llm(system_prompt, compact_prompt, 0.2, 8192, **stream_options)
     result = parse_json_from_llm(result_text)
     items = result.get("items")
     if not isinstance(items, list):
@@ -620,6 +632,23 @@ def normalize_arch_model(raw, *, base=None, project_name: str = ""):
         "boundaries": boundaries,
         "flows": flows,
     }
+    # Provenance belongs to the application, not the model's proposed JSON.
+    prior = base if isinstance(base, dict) else {}
+    groups = [(model["item"], prior.get("item"))]
+    for key in ("components", "services", "boundaries", "flows"):
+        existing = {row["id"]: row for row in _arr(prior, key)
+                    if isinstance(row, dict) and isinstance(row.get("id"), str)}
+        groups.extend((row, existing.get(row["id"])) for row in model[key])
+    for row, original in groups:
+        if not isinstance(original, dict) or original.get("id") != row["id"]:
+            row.update(created_by="ai", last_modified_by="ai")
+            continue
+        changed = any((original.get(key) if original.get(key) is not None else "")
+                      != (value if value is not None else "") for key, value in row.items())
+        creator = original.get("created_by")
+        modifier = original.get("last_modified_by")
+        row["created_by"] = creator if creator in ("ai", "human") else "unknown"
+        row["last_modified_by"] = "ai" if changed else modifier if modifier in ("ai", "human") else "unknown"
     return model, warnings
 
 
@@ -670,7 +699,7 @@ def _diff_model(base, current: dict) -> dict:
     return changes
 
 
-def generate_diagram(payload: dict) -> dict:
+def generate_diagram(payload: dict, *, report=None) -> dict:
     description = (payload.get("description") or "").strip()
     project_name = payload.get("projectName") or ""
     current_model = payload.get("currentModel")
@@ -682,43 +711,63 @@ def generate_diagram(payload: dict) -> dict:
     if len(description) < 5:
         return bad_request("Description is too short.", "请提供至少 5 个字的描述，便于 AI 理解系统组成。")
 
-    prompt = build_diagram_prompt(project_name, description, current_model)
-    result_text = call_llm(build_diagram_system_prompt(), prompt, 0.3, 8192, stream=diagram_stream_enabled())
-    result = parse_json_from_llm(result_text)
-    model, warnings = normalize_arch_model(result, base=current_model, project_name=project_name)
-    if not model["components"] and not model["services"]:
-        raise ValueError("AI 未返回任何有效部件或服务，请换一种描述重试。")
+    if current_model is not None or payload.get("mode") == "modify":
+        return bad_request("Versioned patch required.", "已有架构请从架构版本的增量修改入口提交，以便预览和检查冲突。")
+    return {**_domain_diagram(description, project_name, report, payload.get("projectItems",[])), "description": description}
 
-    changes = _diff_model(current_model, model) if current_model else {}
-    return {
-        "success": True,
-        "plan": _clean(result.get("plan"), 600),
-        "summary": _clean(result.get("summary"), 600),
-        "model": model,
-        "counts": _counts(model),
-        "changes": changes,
-        "warnings": warnings,
-        "description": description,
-    }
-def generate_document_diagram(payload: dict) -> dict:
-    from .prompts.diagram import build_document_diagram_prompts
 
+def _domain_diagram(text, name, report, items):
+    graph = asyncio.run(extract_graph(text, name, report, items=items))
+    if not graph["registry"]:
+        return bad_request("No documented components.", "未识别到明确的架构节点，请补充资料。")
+    return {"success": True, **graph, "counts": _counts(graph["model"]), "changes": {},
+            "summary": f"识别到 {len(graph['systems']) - 1} 个车内域、{len(graph['registry'])} 个节点和 {len(graph['edges'])} 条连线。"}
+
+
+def generate_document_diagram(payload: dict, *, report=None) -> dict:
     text = (payload.get("extractedText") or "").strip()
     filename = payload.get("filename") or "document"
     if len(text) < 5:
         return bad_request("Insufficient document text.", "文档中缺少可识别的系统信息。")
-    system_prompt, user_prompt = build_document_diagram_prompts(filename, text)
-    result = parse_json_from_llm(call_llm(system_prompt, user_prompt, 0.2, 8192, stream=diagram_stream_enabled()))
-    model, warnings = normalize_arch_model(result, project_name=filename)
-    if not model["components"]:
-        return bad_request("No documented components.", "未识别到明确的系统部件，请上传包含相关项及功能描述的文档。")
-    return {
-        "success": True,
-        "plan": _clean(result.get("plan"), 600),
-        "summary": _clean(result.get("summary"), 600),
-        "model": model,
-        "counts": _counts(model),
-        "changes": {},
-        "warnings": warnings,
-        "source": {"filename": filename, "charCount": len(text)},
-    }
+    return {**_domain_diagram(text, filename, report, payload.get("projectItems",[])), "source": {"filename": filename, "charCount": len(text)}}
+
+def assets_from_architecture(payload):
+    """Build the review inventory from the edited board, keeping node and flow provenance."""
+    from .architecture_connectivity import assessment_role
+    diagram = payload.get("diagram", {})
+    shapes = diagram.get("shapes")
+    if not isinstance(shapes, list):
+        return bad_request("Invalid diagram.", "画板中缺少节点列表。")
+    names = {"Hw": "硬件", "Sw": "软件", "Da": "数据流", "Ee": "外部实体", "Dt": "数据"}
+    counts = dict.fromkeys(names, 0)
+    assets, nodes = [], {}
+
+    def add(code, name, shape_id, description):
+        counts[code] += 1
+        assets.append({"assetId": f"AS_{code}_{counts[code]:03}", "assetType": names[code],
+                       "assetName": name, "sourceDiagramId": shape_id, "description": description,
+                       "valueRationale": "", "damageScenarios": [],
+                       "securityProperties": dict.fromkeys(("confidentiality", "integrity", "availability", "authenticity"), False)})
+
+    for s in shapes:
+        if not isinstance(s, dict) or s.get("flowType") != "component" or assessment_role(s):
+            continue
+        code, label, nid = _clean(s.get("assetCode")), _clean(s.get("text"), 400), _clean(s.get("id"), 64)
+        if code in names and label and nid and nid not in nodes:
+            nodes[nid] = (label, _clean(s.get("category")))
+            add(code, label, nid, label)
+    if not nodes:
+        return bad_request("No typed nodes.", "画板中没有已分类的架构节点。")
+
+    for s in shapes:
+        if not isinstance(s, dict) or s.get("kind") != "arrow" or s.get("relationStatus") == "candidate":
+            continue
+        a, b = nodes.get(_clean(s.get("ca"), 64)), nodes.get(_clean(s.get("cb"), 64))
+        if not a or not b or s["ca"] == s["cb"] or {a[1], b[1]} & {"asset", "control"}:
+            continue
+        arrow = " ↔ " if s.get("arrowDir") == "double" else " → "
+        path = a[0] + arrow + b[0]
+        add("Da", _clean(s.get("text"), 400) or path, s.get("id"), path)
+    name = diagram.get("name") or "系统架构图"
+    return {"success": True, "projectName": payload.get("projectName") or name, "assets": assets,
+            "source": "architecture_registry", "systemDescription": name + "\n" + "\n".join(a["assetName"] for a in assets)}

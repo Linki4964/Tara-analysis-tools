@@ -6,25 +6,43 @@
  * coordinates: the frontend auto-layout (`layout.ts`) derives geometry from it.
  */
 
+export type ShapeAuthor = 'ai' | 'human' | 'unknown';
+export type ShapeProvenance = { created_by: ShapeAuthor; last_modified_by: ShapeAuthor; created_version?: number; modified_version?: number; user_confirmed?: boolean; locked_fields?: string[] };
+
+export function readShapeAuthor(value: unknown): ShapeAuthor {
+  return value === 'ai' || value === 'human' ? value : 'unknown';
+}
+
+export function readShapeProvenance(value: Record<string, unknown>): ShapeProvenance {
+  return {
+    created_version: typeof value.created_version === 'number' ? value.created_version : undefined,
+    modified_version: typeof value.modified_version === 'number' ? value.modified_version : undefined,
+    locked_fields: Array.isArray(value.locked_fields) ? value.locked_fields.filter((f): f is string => typeof f==='string') : [],
+    user_confirmed: value.user_confirmed===true,
+    created_by: readShapeAuthor(value.created_by),
+    last_modified_by: readShapeAuthor(value.last_modified_by),
+  };
+}
+
 export type ComponentCategory = 'hardware' | 'software' | 'network' | 'external' | 'asset' | 'control';
 export type BoundaryKind = 'security_domain' | 'trust_boundary';
 export type EndpointKind = 'component' | 'service';
 export type ArrowKind = 'single' | 'double';
 
-export interface ArchItem {
+export interface ArchItem extends Partial<ShapeProvenance> {
   id: string;
   name: string;
   description?: string;
 }
 
-export interface Boundary {
+export interface Boundary extends Partial<ShapeProvenance> {
   id: string;
   name: string;
   kind: BoundaryKind;
   description?: string;
 }
 
-export interface Component {
+export interface Component extends Partial<ShapeProvenance> {
   id: string;
   name: string;
   kind?: string;
@@ -34,7 +52,7 @@ export interface Component {
   description?: string;
 }
 
-export interface Service {
+export interface Service extends Partial<ShapeProvenance> {
   id: string;
   name: string;
   componentId: string;
@@ -47,7 +65,7 @@ export interface EndpointRef {
   id: string;
 }
 
-export interface Flow {
+export interface Flow extends Partial<ShapeProvenance> {
   id: string;
   label?: string;
   source: EndpointRef;
@@ -209,6 +227,7 @@ export function sanitizeModel(input: unknown): ArchModel {
 
   const itemRaw = asDict(src.item) ?? {};
   const item: ArchItem = {
+    ...readShapeProvenance(itemRaw),
     id: ensureId('item', itemRaw.id),
     name: cleanStr(itemRaw.name) || '系统架构图',
     description: cleanStr(itemRaw.description),
@@ -218,6 +237,7 @@ export function sanitizeModel(input: unknown): ArchModel {
     .map((e) => asDict(e))
     .filter((e): e is Record<string, unknown> => e !== null)
     .map((e) => ({
+      ...readShapeProvenance(e),
       id: ensureId('b', e.id),
       name: cleanStr(e.name) || '安全域',
       kind: (cleanStr(e.kind) === 'trust_boundary' ? 'trust_boundary' : 'security_domain') as BoundaryKind,
@@ -237,6 +257,7 @@ export function sanitizeModel(input: unknown): ArchModel {
           : 'hardware';
       const boundaryRaw = cleanStr(e.boundaryId);
       return {
+        ...readShapeProvenance(e),
         id: ensureId('c', e.id),
         name: cleanStr(e.name) || '部件',
         kind: cleanStr(e.kind) || undefined,
@@ -254,6 +275,7 @@ export function sanitizeModel(input: unknown): ArchModel {
     .filter((e): e is Record<string, unknown> => e !== null)
     .filter((e) => compIds.has(cleanStr(e.componentId)))
     .map((e) => ({
+      ...readShapeProvenance(e),
       id: ensureId('s', e.id),
       name: cleanStr(e.name) || '服务',
       componentId: cleanStr(e.componentId),
@@ -284,6 +306,7 @@ export function sanitizeModel(input: unknown): ArchModel {
       ? (cleanStr(e.arrow) as ArrowKind)
       : 'single';
     flows.push({
+      ...readShapeProvenance(e),
       id: ensureId('f', e.id),
       label: cleanStr(e.label, 80) || undefined,
       source,

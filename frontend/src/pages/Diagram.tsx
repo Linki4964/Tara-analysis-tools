@@ -7,7 +7,7 @@
  * 普通可编辑的矢量对象；AI 草图使用语义布局，也可随时使用 ELK 整理。
  *
  * 保留的外围功能不变：顶部导航（返回 / 撤销重做 / 缩放 / 导出 / 下一步）、
- * 左侧运行记录、底部 AI 输入、localStorage 持久化（key `tara-arch:*`）。
+ * 左侧 AI 对话与运行记录、localStorage 持久化（key `tara-arch:*`）。
  */
 import {
   useCallback,
@@ -44,6 +44,11 @@ import {
   X,
 } from 'lucide-react';
 import DrawCanvas, { type ContextOpen } from '../diagram/canvas';
+import { get, post, upload } from '../api/client';
+import { PatchPreview, type Proposal } from '../diagram/VersionPanel';
+import type { Connectivity } from '../diagram/ConnectivityPanel';
+import DomainCanvas from '../diagram/DomainCanvas';
+import { layOutDomainGraph } from '../diagram/domainGraph';
 import Toolbox from '../diagram/toolbox';
 import { matchAssetToShapes } from '../diagram/assetReview';
 import ItemRecognitionDrawer from '../components/ItemRecognitionDrawer';
@@ -53,6 +58,7 @@ import {
   flattenArchModel,
   makeShapeIdFactory,
   resolveConnectors,
+
   sanitizeShapes,
 } from '../diagram/shapes';
 import type { DrawShape, ShapeKind, ToolId } from '../diagram/shapes';
@@ -88,8 +94,11 @@ export interface DiagramEmbedProps {
 }
 
 const DEFAULT_NAME = '系统架构画板';
+const authorLabel = (author: DrawShape['created_by']) =>
+  author === 'ai' ? 'AI' : author === 'human' ? '人工' : '未知';
 
 const CHIP_EXAMPLES = [
+  { label: '整改孤立节点', prompt: '整改全图：检查每个节点，补齐有依据的接口和正常关系，将车外实体统一归入车外域，列出可以确认的修改和待核实的对端。' },
   { label: '生成 TBOX-VCU 架构', prompt: 'TBOX 通过整车 CAN 总线连接 VCU 与中央网关；手机 APP 经 TSP 云端远程下发控制指令；攻击者可能经蓝牙或 OBD 进入，网关处有防火墙。' },
   { label: '为网关添加 IDS 服务', prompt: '为网关增加入侵检测（IDS）服务，并把 OBD 诊断口划入独立信任边界。' },
 ];
@@ -98,12 +107,12 @@ const HELP_ITEMS = [
   ['绘制与连线', '在右侧选择图元后，按住并拖拽绘制。选择箭头工具并点击矩形，拖动连接点到其他图元即可创建智能连线。'],
   ['编辑画板', '选中图元可移动或调整大小；双击文字编辑，右键可剪切、复制、粘贴、删除及调整层级。'],
   ['浏览画布', '鼠标中键拖动平移；在画布上按住 Ctrl 并滚动滚轮，以鼠标位置为中心缩放。也可使用顶部按钮或适应视图。'],
-  ['AI 辅助绘图', '在底部描述架构或上传文档，生成可编辑的草图；打开相关项识别侧边栏，点击 AI 解析生成相关项，再进入下一步。'],
+  ['AI 辅助绘图', '在左侧对话框描述架构或上传文档，生成可编辑的草图；打开相关项识别侧边栏，点击 AI 解析生成相关项，再进入下一步。'],
 ];
 
-const SUGGEST = '描述整车系统构成，让 AI 画一版架构草图（可继续手动修改）…';
+const SUGGEST = '描述要创建或修改的架构…';
 
-type LogLine = { kind: 'step' | 'ok' | 'err' | 'think'; text: string };
+type LogLine = { kind: 'user' | 'step' | 'ok' | 'err' | 'think' | 'model'; text: string; modelId?: string; title?: string };
 
 export interface DiagramDocument {
   name: string;
@@ -158,9 +167,41 @@ function DiagramInner({ runId, notify, onStats, onBack, onEnsureRun, onAnalyze, 
   const [doc, setDoc] = useState<BoardDoc>(() => loadStored(keyRef.current));
   const docRef = useRef(doc);
   const shapes = doc.shapes;
+  const [draftId] = useState(() => {
+    const key='tara-architecture-draft';
+    const id=localStorage.getItem(key)||'draft-'+Array.from(crypto.getRandomValues(new Uint8Array(16)),b=>b.toString(16).padStart(2,'0')).join('');
+    if (!runId) localStorage.setItem(key,id);
+    return id;
+  });
+  const graph=runId || draftId;
+  const path='/api/architecture/'+encodeURIComponent(graph);
+  const previousGraph=useRef(graph);
+  const installedGraph=useRef(graph);
+  const activeGraph=useRef(graph);
+  activeGraph.current=graph;
+  const [version,setVersion]=useState(0);
+  const headVersion=useRef(0);
+  const ready=useRef(false);
+  const writing=useRef(false);
+  const [proposal,setProposal]=useState<Proposal|null>(null);
+  const [reviewOpen, setReviewOpen] = useState(false);
+  const revision = useRef<string | undefined>(undefined);
+  const [check, setCheck] = useState<Connectivity>();
+  type Head={version:number;doc:BoardDoc;revision?:string;connectivity?:Connectivity;draft?:boolean};
+  const install=useCallback((head:Head)=>{
+    installedGraph.current=activeGraph.current;
+    revision.current=head.revision;
+    setCheck(head.connectivity);
+    const next={name:head.doc.name, shapes:head.doc.shapes.map(s =>
+      s.bends && typeof s.w==='number' ? s : sanitizeShapes([s])[0])};
+    headVersion.current=head.version;setVersion(head.version);
+    docRef.current=next;setDoc(next);
+    const alive=new Set(next.shapes.map(s=>s.id));
+    setSelectedIds(ids=>ids.every(id=>alive.has(id))?ids:ids.filter(id=>alive.has(id)));
+  },[]);
 
-  const [past, setPast] = useState<DrawShape[][]>([]);
-  const [future, setFuture] = useState<DrawShape[][]>([]);
+  const [past, setPast] = useState<number[]>([]);
+  const [future, setFuture] = useState<number[]>([]);
 
   const [chatText, setChatText] = useState('');
   const [sending, setSending] = useState(false);
@@ -175,12 +216,17 @@ function DiagramInner({ runId, notify, onStats, onBack, onEnsureRun, onAnalyze, 
   const itemResults = recognizedItems ?? localRecognizedItems;
   const [arranging, setArranging] = useState(false);
   const [aiLog, setAiLog] = useState<LogLine[]>([]);
-  const [logOpen, setLogOpen] = useState(false);
+  const [logOpen, setLogOpen] = useState(true);
   const [helpOpen, setHelpOpen] = useState(false);
   const [panelOpen, setPanelOpen] = useState(true);
   const [opsOpen, setOpsOpen] = useState(false);
   const [camera, setCamera] = useState<CanvasCamera>({ zoom: 0.85, pan: { x: 0, y: 0 } });
   const { zoom, pan } = camera;
+  const [freeEdit, setFreeEdit] = useState(false);
+  const hasRegistry = shapes.some(s => s.flowType === 'component');
+  const compatible = shapes.every(s => s.flowType || (s.kind === 'arrow' && s.ca && s.cb));
+  const grouped = hasRegistry && !freeEdit && compatible;
+  const [advancing, setAdvancing] = useState(false);
   const [tool, setTool] = useState<ToolId>('select');
   const [selectedIds, setSelectedIds] = useState<string[]>([]);
   const [toast, setToast] = useState('');
@@ -195,8 +241,7 @@ function DiagramInner({ runId, notify, onStats, onBack, onEnsureRun, onAnalyze, 
   const logPanelRef = useRef<HTMLElement>(null);
   const logButtonRef = useRef<HTMLButtonElement>(null);
   const toolboxRef = useRef<HTMLElement>(null);
-  const chatWrapRef = useRef<HTMLDivElement>(null);
-  const chatInputRef = useRef<HTMLInputElement>(null);
+  const chatInputRef = useRef<HTMLTextAreaElement>(null);
   const helpButtonRef = useRef<HTMLButtonElement>(null);
   const helpCloseRef = useRef<HTMLButtonElement>(null);
   const persistTimer = useRef<number | null>(null);
@@ -206,7 +251,11 @@ function DiagramInner({ runId, notify, onStats, onBack, onEnsureRun, onAnalyze, 
   const nonText = useMemo(() => shapes.filter((s) => s.kind !== 'text').length, [shapes]);
   const hasContent = nonText > 0;
   const empty = shapes.length === 0;
-  const view = useMemo(() => resolveConnectors(shapes), [shapes]);
+  const hidden = useMemo(() => new Set(check?.roles || []), [check]);
+  const candidates = useMemo(() => new Set(check?.candidates.map(c => c.id)), [check]);
+  const view = useMemo(() => resolveConnectors(shapes.filter(s => !hidden.has(s.id) && !s.isAssessmentRole))
+    .map(s => check && s.flowType === 'component' ? {...s, orphan:check.isolated.includes(s.id), isTargetItem:s.id === check.target} : candidates.has(s.id) ? {...s, relationStatus:'candidate' as const} : s), [shapes, hidden, check, candidates]);
+  const analysisShapes = useMemo(() => view.filter(s => s.relationStatus !== 'candidate'), [view]);
   const reviewHighlightIds = useMemo(() => matchAssetToShapes(itemRecognitionOpen && focusedItem
     ? { assetName: focusedItem.itemName, assetType: '' } : null, view), [itemRecognitionOpen, focusedItem, view]);
   // Selected ids in drawing order (keeps z-order ops predictable) + quick count.
@@ -219,6 +268,7 @@ function DiagramInner({ runId, notify, onStats, onBack, onEnsureRun, onAnalyze, 
   /* ---------- persistence (debounced) ---------- */
   useEffect(() => {
     docRef.current = doc;
+    if (!ready.current) return;
     if (persistTimer.current) window.clearTimeout(persistTimer.current);
     persistTimer.current = window.setTimeout(() => {
       try {
@@ -233,35 +283,45 @@ function DiagramInner({ runId, notify, onStats, onBack, onEnsureRun, onAnalyze, 
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [doc]);
 
-  // A diagram can be drawn before the project has a persisted run ID.  When
-  // the run is created, move that temporary board to the run-specific key so
-  // reopening the project restores the same diagram instead of an empty one.
   useEffect(() => {
-    const nextKey = storageKey(runId);
-    if (nextKey === keyRef.current) return;
-
-    const savedForRun = loadStored(nextKey);
-    const currentDoc = docRef.current;
-    const nextDoc = savedForRun.shapes.length > 0 ? savedForRun : currentDoc;
-    keyRef.current = nextKey;
-    setDoc(nextDoc);
-    try {
-      window.localStorage.setItem(nextKey, JSON.stringify(nextDoc));
-    } catch {
-      /* storage full / unavailable — normal debounced persistence will retry */
+    let cancelled=false;
+    const previous=previousGraph.current;
+    ready.current=false;
+    keyRef.current=storageKey(runId);
+    const stored=loadStored(keyRef.current);
+    setProposal(null);setPast([]);setFuture([]);
+    async function load(){
+      let head=runId && previous.startsWith('draft-') ? await post<Head>(path+'/adopt/'+previous,{}) : await get<Head>(path+'/head');
+      if(cancelled)return;
+      if (head.version && !head.draft && !head.connectivity?.valid) {
+        try { head = await post<Head>(path+'/commit',{mode:'begin_repair',base_version:head.version}); }
+        catch { head = await get<Head>(path+'/head'); if (!head.draft && !head.connectivity?.valid) throw Error('整改草稿载入失败'); }
+      }
+      if(!head.version && !head.draft && stored.shapes.length){
+        try { head=await post<Head>(path+'/commit',{mode:'migrate',base_version:0,doc:stored}); }
+        catch { head=await get<Head>(path+'/head');if(!head.version && !head.draft)throw Error('原画布迁移失败'); }
+      }
+      if(cancelled)return;
+      if(previous.startsWith('draft-') && runId && previous!==graph){
+        localStorage.removeItem('tara-architecture-draft');localStorage.removeItem(storageKey(null));
+      }
+      previousGraph.current=graph;ready.current=true;
+      install(head);
     }
-  }, [runId]);
+    void load().catch(e=>{if(!cancelled)setToast('版本记录载入失败：'+String(e));});
+    return ()=>{cancelled=true;};
+  },[graph,runId,path,install]);
 
   // Create the project record as soon as the user has drawn meaningful
   // content.  Otherwise a brand-new board only has a temporary browser key
   // and cannot be reopened from the project list after the user leaves.
   useEffect(() => {
-    if (runId || !onEnsureRun || nonText === 0 || creatingRunRef.current) return;
+    if (!ready.current || (!headVersion.current && !revision.current) || runId || !onEnsureRun || nonText === 0 || creatingRunRef.current) return;
     creatingRunRef.current = true;
     Promise.resolve(onEnsureRun(doc.name)).catch(() => {
       creatingRunRef.current = false;
     });
-  }, [runId, onEnsureRun, nonText, doc.name]);
+  }, [runId, onEnsureRun, nonText, doc.name,version]);
 
   /* ---------- stats to parent ---------- */
   useEffect(() => {
@@ -280,44 +340,67 @@ function DiagramInner({ runId, notify, onStats, onBack, onEnsureRun, onAnalyze, 
   const canUndo = past.length > 0;
   const canRedo = future.length > 0;
 
-  const commitShapes = useCallback(
-    (next: DrawShape[], opts?: { record?: boolean }) => {
-      const record = opts?.record !== false;
-      const current = docRef.current.shapes;
-      if (JSON.stringify(next) === JSON.stringify(current)) return;
-      if (record) {
-        setPast((p) => {
-          const arr = [...p, current];
-          return arr.length > 50 ? arr.slice(arr.length - 50) : arr;
-        });
-        setFuture([]);
+  const submit=useCallback(async(payload:Record<string,unknown>,record=true)=>{
+    if(!ready.current || writing.current)throw Error('正在同步架构版本，请稍后提交');
+    writing.current=true;
+    const priorVersion=headVersion.current;
+    try{
+      const head=await post<Head>(path+'/commit',{base_version:headVersion.current,revision:revision.current,...payload});
+      if(activeGraph.current!==graph)throw Error('项目已切换');
+      if(record && head.version!==headVersion.current){setPast(p=>[...p,priorVersion].slice(-50));setFuture([]);}
+      install(head);
+      return head;
+    }catch(e){
+      if(activeGraph.current===graph && /版本已变化|草稿已变化/.test(String(e))){
+        install(await get<Head>(path+'/head'));setPast([]);setFuture([]);
       }
-      setDoc((d) => ({ ...d, shapes: next }));
-    },
-    [shapes]
-  );
-
-  const undo = useCallback(() => {
-    setPast((p) => {
-      if (!p.length) return p;
-      const prev = p[p.length - 1];
-      setFuture((f) => [...f, shapes]);
-      setDoc((d) => ({ ...d, shapes: prev }));
-      setSelectedIds([]);
-      return p.slice(0, -1);
+      throw e;
+    }finally{writing.current=false;}
+  },[graph,path,install]);
+  const commitShapes = useCallback(async(next:DrawShape[],opts?:{name?:string;author?:'ai'|'human';base?:number})=>{
+    const current=docRef.current;
+    const name=opts?.name||current.name;
+    if(name===current.name && JSON.stringify(next)===JSON.stringify(current.shapes))return true;
+    try{
+      if(opts?.author==='ai'){
+        await submit({mode:'initial',base_version:opts.base??version,doc:{name,shapes:next}});
+      }else{
+        const previous=new Map(current.shapes.map(s=>[s.id,s]));
+        const kept=new Set(next.map(s=>s.id));
+        const edits:Array<{op:string;id:string;fields?:Record<string,unknown>}>=
+          current.shapes.filter(s=>!kept.has(s.id)).map(s=>({op:'remove',id:s.id}));
+        for(const shape of next){
+          const prior=previous.get(shape.id);
+          const fields=Object.fromEntries(Object.entries(shape).filter(([key,val])=>
+            !prior || JSON.stringify(prior[key as keyof DrawShape])!==JSON.stringify(val)).map(([k,v])=>[k,v??null]));
+          if(Object.keys(fields).length)edits.push({op:prior?'update':'add',id:shape.id,fields});
+        }
+        await submit({mode:'manual',edits,order:next.map(s=>s.id),name,base_version:version});
+      }
+      return true;
+    }catch(e){showToast(String(e));return false;}
+  },[submit,showToast,version]);
+  function commitCanvas(next: DrawShape[]) {
+    const keep = new Map(next.map(shape => [shape.id, shape]));
+    const merged = shapes.flatMap(shape => {
+      if (hidden.has(shape.id)) return [shape];
+      const edited = keep.get(shape.id);
+      keep.delete(shape.id);
+      if (edited && candidates.has(shape.id)) return [{...edited, relationStatus:shape.relationStatus}];
+      return edited ? [edited] : [];
     });
-  }, [shapes]);
-
-  const redo = useCallback(() => {
-    setFuture((f) => {
-      if (!f.length) return f;
-      const nxt = f[f.length - 1];
-      setPast((p) => [...p, shapes]);
-      setDoc((d) => ({ ...d, shapes: nxt }));
-      setSelectedIds([]);
-      return f.slice(0, -1);
-    });
-  }, [shapes]);
+    return commitShapes([...merged, ...keep.values()]);
+  }
+  const undo=async()=>{
+    if(!past.length)return;
+    try{await submit({mode:'rollback',target_version:past[past.length-1]},false);
+      setFuture(f=>[...f,version]);setPast(p=>p.slice(0,-1));}catch(e){showToast(String(e));}
+  };
+  const redo=async()=>{
+    if(!future.length)return;
+    try{await submit({mode:'rollback',target_version:future[future.length-1]},false);
+      setPast(p=>[...p,version]);setFuture(f=>f.slice(0,-1));}catch(e){showToast(String(e));}
+  };
 
   /* ---------- context menu / clipboard / z-order ---------- */
   const copySelection = useCallback(() => {
@@ -331,7 +414,7 @@ function DiagramInner({ runId, notify, onStats, onBack, onEnsureRun, onAnalyze, 
     if (!selCount) return;
     const gone = new Set(selectedIds);
     clipRef.current = selectedShapes;
-    commitShapes(resolveConnectors(shapes.filter((s) => !gone.has(s.id))));
+    commitShapes(resolveConnectors(shapes.filter((s) => !gone.has(s.id)).map(s=>s.parentId && gone.has(s.parentId)?{...s,parentId:undefined}:s)));
     setSelectedIds([]);
     setCtxMenu(null);
     showToast(`已剪切 ${selCount} 个对象`);
@@ -427,7 +510,7 @@ function DiagramInner({ runId, notify, onStats, onBack, onEnsureRun, onAnalyze, 
       if (selectedIds.length > 0 && (e.key === 'Enter' || e.key === 'Delete' || e.key === 'Backspace')) {
         e.preventDefault();
         const gone = new Set(selectedIds);
-        commitShapes(resolveConnectors(shapes.filter((s) => !gone.has(s.id))));
+        commitShapes(resolveConnectors(shapes.filter((s) => !gone.has(s.id)).map(s=>s.parentId && gone.has(s.parentId)?{...s,parentId:undefined}:s)));
         setSelectedIds([]);
       }
     };
@@ -437,11 +520,20 @@ function DiagramInner({ runId, notify, onStats, onBack, onEnsureRun, onAnalyze, 
 
   /* ---------- helpers ---------- */
   const logLine = useCallback((kind: LogLine['kind'], text: string) => {
+    const log = logRef.current;
+    const follow = !log || log.scrollHeight - log.scrollTop - log.clientHeight < 36;
     setAiLog((lines) => {
-      const next = [...lines, { kind, text }];
+      let entry: LogLine = { kind, text };
+      if (kind === 'model') {
+        const [modelId, title, ...detail] = text.split('\n');
+        entry = { kind, modelId, title, text: detail.join('\n') };
+        const index = lines.findIndex(line => line.modelId === modelId);
+        if (index >= 0) return lines.map((line, i) => i === index ? entry : line);
+      }
+      const next = [...lines, entry];
       return next.length > 120 ? next.slice(next.length - 120) : next;
     });
-    requestAnimationFrame(() => {
+    if (follow) requestAnimationFrame(() => {
       logRef.current?.scrollTo({ top: logRef.current.scrollHeight });
     });
   }, []);
@@ -449,6 +541,25 @@ function DiagramInner({ runId, notify, onStats, onBack, onEnsureRun, onAnalyze, 
   const pushStatus = (text: string) => logLine('ok', text);
 
   /* ---------- AI：按描述绘制一版草图（转成可编辑对象） ---------- */
+  const requestPatch=async(instruction:string,evidence='',base=headVersion.current)=>{
+    if(!ready.current)throw Error('版本记录仍在载入');
+    const result=await post<Proposal>(path+'/propose',{base_version:base,revision:revision.current,instruction,evidence,focus:selectedIds});
+    if(activeGraph.current!==graph)return;
+    setProposal(result);
+    setReviewOpen(false);
+    setLogOpen(true);
+    const operations = result.operations.map(operation => {
+      const action = { add: '新增', update: '修改', remove: '删除' }[operation.op];
+      const label = operation.fields?.text || shapes.find(shape => shape.id === operation.id)?.text || operation.id;
+      const changes = Object.entries(operation.fields ?? {}).map(([field, value]) => field + '：' + String(value));
+      return [action + '：' + label, ...changes].join('\n');
+    });
+    logLine('ok', [
+      operations.length ? '收到 ' + operations.length + ' 项修改，可在下方审阅。' : '本次没有可提交的修改。',
+      ...operations,
+      ...result.suggestions,
+    ].join('\n'));
+  };
   const handleChatSend = useCallback(async () => {
     const desc = chatText.trim();
     if (!desc || sending || aiBusyRef.current || analyzingItems || arranging) return;
@@ -456,22 +567,29 @@ function DiagramInner({ runId, notify, onStats, onBack, onEnsureRun, onAnalyze, 
     setSending(true);
     const wasEmpty = empty;
     setLogOpen(true);
-    logLine('step', `AI 按描述绘制架构草图… ${desc.slice(0, 60)}`);
+    logLine('user', desc);
+    logLine('step', '正在提交架构描述…');
     try {
+      if(!wasEmpty){await requestPatch(desc);setChatText('');return;}
+      const base=headVersion.current;
       const res = await taraApi.generateDiagram({
         runId: runId || undefined,
         description: desc,
         mode: 'create',
         currentModel: null,
-      });
+      }, logLine);
       if (!res.success) throw new Error('后端返回失败');
       if (res.plan) logLine('think', `计划：${res.plan}`);
       if (res.summary) pushStatus(`完成：${res.summary}`);
       if (!wasEmpty) logLine('think', '原有内容会保留在“撤销”历史中，可一步恢复。');
       for (const w of res.warnings ?? []) logLine('think', `提示：${w}`);
       const model = sanitizeModel(res.model);
-      const nextShapes = flattenArchModel(model);
-      commitShapes(nextShapes);
+      logLine('step', res.reactFlow ? '正在用 ELK 排列信任边界、域内节点和连线。' : '正在排列架构图元。');
+      const nextShapes = res.reactFlow ? await layOutDomainGraph(res.reactFlow) : flattenArchModel(model);
+      if(!await commitShapes(nextShapes, { name: model.item.name, author: 'ai',base }))return;
+      logLine('ok', '布局完成，架构图已生成，可在画布上编辑。');
+      setTool('select');
+      setFreeEdit(false);
       setSelectedIds([]);
       setChatText('');
       showToast(nextShapes.length ? 'AI 草图已生成，可手动修改' : '模型为空，请补充描述');
@@ -485,7 +603,7 @@ function DiagramInner({ runId, notify, onStats, onBack, onEnsureRun, onAnalyze, 
       setSending(false);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [chatText, sending, analyzingItems, arranging, empty, runId, commitShapes]);
+  }, [chatText, sending, analyzingItems, arranging, empty, runId, commitShapes, selectedIds, shapes]);
 
   /* ---------- view / zoom (camera) ---------- */
 
@@ -501,7 +619,6 @@ function DiagramInner({ runId, notify, onStats, onBack, onEnsureRun, onAnalyze, 
     };
     return safeCanvasRect(full.width, full.height, {
       navbar: box(navbarRef.current),
-      chat: box(chatWrapRef.current),
       log: box(logPanelRef.current ?? logButtonRef.current),
       toolbox: box(toolboxRef.current),
     });
@@ -571,18 +688,29 @@ function DiagramInner({ runId, notify, onStats, onBack, onEnsureRun, onAnalyze, 
     setSending(true);
     setActiveFile(file.name);
     setLogOpen(true);
-    logLine('step', `正在读取文档并让 AI 识别相关项与结构… ${file.name}`);
+    logLine('step', `AI 绘图流程 · 正在读取架构文档… ${file.name}`);
     try {
-      const res = await taraApi.generateDiagramFromDocument(file);
+      if(docRef.current.shapes.length){
+        const base=headVersion.current;
+        const source=await upload<{extractedText:string}>(path+'/evidence',file);
+        await requestPatch(chatText.trim()||'根据文档中明确的架构变化提出最少修改',source.extractedText,base);
+        return;
+      }
+      const base=headVersion.current;
+      const res = await taraApi.generateDiagramFromDocument(file, logLine, runId);
       const model = sanitizeModel(res.model);
-      if (!model.components.length) throw new Error('未识别到有效组件');
-      const nextShapes = flattenArchModel(model);
+      if (!model.components.length && !res.reactFlow?.assessmentRoles?.length) throw new Error('未识别到有效组件');
+      logLine('step', res.reactFlow ? '正在用 ELK 排列信任边界、域内节点和连线。' : '正在排列架构图元。');
+      const nextShapes = res.reactFlow ? await layOutDomainGraph(res.reactFlow) : flattenArchModel(model);
       if (!nextShapes.length) throw new Error('未能生成有效图形');
       logLine('ok', `文档解析完成：${res.source.charCount.toLocaleString()} 字符；识别到相关项「${model.item.name}」、${res.counts.components} 个部件、${res.counts.services} 个功能/服务和 ${res.counts.flows} 条数据流。`);
       if (res.summary) logLine('ok', res.summary);
       for (const warning of res.warnings ?? []) logLine('think', `提示：${warning}`);
       if (docRef.current.shapes.length) logLine('think', '原画布可通过撤销恢复。');
-      commitShapes(nextShapes);
+      if(!await commitShapes(nextShapes, { name: model.item.name, author: 'ai',base }))return;
+      logLine('ok', '布局完成，架构图已生成，可在画布上编辑。');
+      setTool('select');
+      setFreeEdit(false);
       setSelectedIds([]);
       showToast('文档架构草图已生成，可手动编辑');
       requestAnimationFrame(() => fitView(nextShapes));
@@ -618,7 +746,7 @@ function DiagramInner({ runId, notify, onStats, onBack, onEnsureRun, onAnalyze, 
   useEffect(() => {
     const t = window.setTimeout(() => fitView(), 220);
     return () => window.clearTimeout(t);
-  }, [fitView, logOpen, panelOpen, runId]);
+  }, [fitView, runId]);
 
   useEffect(() => {
     const stage = stageRef.current;
@@ -673,9 +801,7 @@ function DiagramInner({ runId, notify, onStats, onBack, onEnsureRun, onAnalyze, 
 
   /* ---------- actions ---------- */
   const handleClear = () => {
-    setPast((p) => [...p, shapes].slice(-50));
-    setFuture([]);
-    setDoc({ name: doc.name, shapes: [] });
+    void commitShapes([]);
     setSelectedIds([]);
     showToast('已清空画布（可撤销）');
   };
@@ -687,9 +813,10 @@ function DiagramInner({ runId, notify, onStats, onBack, onEnsureRun, onAnalyze, 
     setLogOpen(true);
     logLine('step', '正在将架构图 JSON 交给 AI 解析相关项与功能…');
     try {
-      const result = await onAnalyze({ name: doc.name, shapes: resolveConnectors(shapes) }, logLine);
+      const result = await onAnalyze({ name: doc.name, shapes: analysisShapes }, logLine);
       if (!Array.isArray(result.items) || !result.items.length) throw new Error('AI 未返回有效相关项。');
       setLocalRecognizedItems(result.items);
+      if (activeGraph.current === graph) install(await get<Head>(path+'/head'));
       logLine('ok', '相关项定义已生成，可在侧边栏查看并进入下一步。');
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
@@ -699,17 +826,24 @@ function DiagramInner({ runId, notify, onStats, onBack, onEnsureRun, onAnalyze, 
     } finally {
       setAnalyzingItems(false);
     }
-  }, [onAnalyze, analyzingItems, sending, arranging, hasContent, doc.name, shapes, logLine, showToast]);
+  }, [onAnalyze, analyzingItems, sending, arranging, hasContent, doc.name, analysisShapes, logLine, showToast, graph, path, install]);
 
   const handleNext = useCallback(async () => {
-    if (!onNext || analyzingItems) return;
-    await onNext({ name: doc.name, shapes: resolveConnectors(shapes) });
-  }, [onNext, analyzingItems, doc.name, shapes]);
+    if (!onNext || analyzingItems || advancing) return;
+    setAdvancing(true);
+    try {
+      await onNext({ name: doc.name, shapes: analysisShapes });
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : String(err));
+    } finally {
+      setAdvancing(false);
+    }
+  }, [onNext, analyzingItems, advancing, doc.name, analysisShapes, showToast]);
 
   const deleteSelected = useCallback(() => {
     if (!selCount) return;
     const gone = new Set(selectedIds);
-    commitShapes(resolveConnectors(shapes.filter((s) => !gone.has(s.id))));
+    commitShapes(resolveConnectors(shapes.filter((s) => !gone.has(s.id)).map(s=>s.parentId && gone.has(s.parentId)?{...s,parentId:undefined}:s)));
     setSelectedIds([]);
     setCtxMenu(null);
   }, [shapes, selectedIds, selCount, commitShapes]);
@@ -722,18 +856,22 @@ function DiagramInner({ runId, notify, onStats, onBack, onEnsureRun, onAnalyze, 
       {/* ------------------- infinite canvas stage (panels float above) ------------------- */}
       <div className="arch-stage" ref={stageRef} onPointerDown={onStagePointerDown}>
         <div className="arch-canvas-host" ref={hostRef}>
+          <div style={{ display: grouped ? 'none' : 'contents' }}>
           <DrawCanvas
-            shapes={view}
+            shapes={view} reservedIds={hidden}
             tool={tool}
             zoom={zoom}
             pan={pan}
             selectedIds={selectedIds}
             reviewHighlightIds={reviewHighlightIds}
             onSelect={setSelectedIds}
-            onCommit={(next) => commitShapes(next)}
+            onCommit={commitCanvas}
             contentRef={svgRef}
             onContextOpen={openCtxMenu}
           />
+          </div>
+          {grouped && <DomainCanvas shapes={view} reservedIds={hidden} viewport={{ x: pan.x, y: pan.y, zoom }}
+            selected={selectedIds} highlighted={reviewHighlightIds} onSelect={setSelectedIds} onCommit={commitCanvas} />}
             {empty && tool === 'select' && (
               <div className="dc-welcome">
                 <Share2 size={34} />
@@ -866,8 +1004,8 @@ function DiagramInner({ runId, notify, onStats, onBack, onEnsureRun, onAnalyze, 
             </button>
           )}
           {onNext && (
-            <button type="button" className="diagram-navbar-next" onClick={() => void handleNext()} disabled={analyzingItems || sending} title="进入相关项定义">
-              <ArrowRight size={16} /> 进入相关项
+            <button type="button" className="diagram-navbar-next" onClick={() => void handleNext()} disabled={analyzingItems || sending || advancing} title={hasRegistry ? "从当前架构生成资产清单" : "进入相关项定义"}>
+              <ArrowRight size={16} /> {hasRegistry ? "下一步 · 资产清单" : "进入相关项"}
             </button>
           )}
         </div>
@@ -875,21 +1013,27 @@ function DiagramInner({ runId, notify, onStats, onBack, onEnsureRun, onAnalyze, 
 
       {/* --------------------- agent log (left) --------------------- */}
       {logOpen ? (
-        <aside className="diagram-agentlog" ref={logPanelRef} id="diagram-run-log" aria-label="运行记录">
+        <aside className="diagram-agentlog" ref={logPanelRef} id="diagram-run-log" aria-label="AI 架构助手">
           <div className="diagram-agentlog-head">
-            <span className="diagram-agentlog-title"><MessageSquare size={15} /> 运行记录</span>
-            <button type="button" className="diagram-agentlog-close" title="折叠运行记录" aria-label="折叠运行记录" onClick={() => setLogOpen(false)}>
+            <span className="diagram-agentlog-title"><MessageSquare size={15} /> AI 架构助手</span>
+            <button type="button" className="diagram-agentlog-close" title="折叠 AI 架构助手" aria-label="折叠 AI 架构助手" onClick={() => { setReviewOpen(false); setLogOpen(false); }}>
               <ChevronLeft size={16} />
             </button>
           </div>
-          <div className="diagram-agentlog-body" ref={logRef} role="log" aria-live="polite">
+          <div className="diagram-agentlog-body" ref={logRef} role="log" aria-label="运行记录" aria-live="polite" tabIndex={0}>
             {aiLog.length === 0 && <div className="diagram-agentlog-empty">暂无运行记录</div>}
-            {aiLog.map((line, i) => (
+            {aiLog.map((line, i) => line.kind === 'model' ? (
+              <details key={line.modelId} open className="diagram-model-log">
+                <summary><span>{line.title}</span><small>{line.text.split('\n')[1]}</small></summary>
+                <div className="diagram-model-log-detail">{line.text.split('\n').filter((_, index) => index !== 1).join('\n')}</div>
+              </details>
+            ) : (
               <div className={`diagram-agentlog-line diagram-agentlog-line--${line.kind}`} key={i}>
-                <span className="diagram-agentlog-dot">{line.kind === 'err' ? '✕' : line.kind === 'think' ? '✦' : '●'}</span>
+                {line.kind !== 'user' && <span className="diagram-agentlog-dot" aria-hidden="true">{line.kind === 'err' ? '✕' : line.kind === 'think' ? '✦' : '●'}</span>}
                 <span className="diagram-agentlog-text">{line.text}</span>
               </div>
             ))}
+
           </div>
           {(onAnalyze || onOpenItemDraft) && (
             <div className="diagram-agentlog-actions">
@@ -901,9 +1045,87 @@ function DiagramInner({ runId, notify, onStats, onBack, onEnsureRun, onAnalyze, 
                 onClick={() => onOpenItemDraft({ name: doc.name, shapes })}>本地整理人工草稿</button>}
             </div>
           )}
+          <div className="diagram-chat-wrap">
+            {activeFile && (
+              <div className="diagram-upload-status" role="status">
+                <Loader2 size={14} className="diagram-chat-spin" />
+                <span>{activeFile}</span>
+                <small>正在解析并生成架构图…</small>
+              </div>
+            )}
+            <div className="diagram-chat-chips">
+              {CHIP_EXAMPLES.map(chip => (
+                <button key={chip.label} type="button" className="diagram-chat-chip" disabled={sending}
+                  title={chip.prompt} onClick={() => { setChatText(chip.prompt); chatInputRef.current?.focus(); }}>
+                  {chip.label}
+                </button>
+              ))}
+              {proposal && (
+                <div className="diagram-review-anchor">
+                  <button type="button" className="diagram-chat-chip" aria-expanded={reviewOpen}
+                    onClick={() => setReviewOpen(open => !open)}>
+                    {proposal.operations.length ? '审阅修改' : '查看结果'}
+                  </button>
+                  {reviewOpen && <PatchPreview key={proposal.patch_id+':'+version} proposal={proposal} shapes={shapes} stale={version!==proposal.base_version}
+                    onClose={() => setReviewOpen(false)} onResolve={() => { setReviewOpen(false); setProposal(null); }}
+                    onApply={async (selected, confirmed) => {
+                      const result = await submit({mode:'patch',patch_id:proposal.patch_id,selected,confirmed});
+                      setReviewOpen(false);
+                      setProposal(null);
+                      logLine('ok',result.draft ? '修改已存入草稿，请继续整改。' : '已提交所选修改。');
+                    }}/>}
+                </div>
+              )}
+            </div>
+            <div className="diagram-chat">
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept=".docx,.pdf,.xlsx,.csv,.txt,.md,.json"
+                hidden
+                onChange={(event) => {
+                  const file = event.currentTarget.files?.[0];
+                  event.currentTarget.value = '';
+                  if (file) void handleDocumentUpload(file);
+                }}
+              />
+              <textarea
+                rows={2}
+                aria-label="架构描述"
+                ref={chatInputRef}
+                className="diagram-chat-input"
+                placeholder={SUGGEST}
+                value={chatText}
+                onChange={(e) => setChatText(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+                    e.preventDefault();
+                    void handleChatSend();
+                  }
+                }}
+                disabled={sending}
+              />
+              <div className="diagram-chat-toolbar">
+                <button
+                  type="button"
+                  className="diagram-chat-upload"
+                  disabled={sending || analyzingItems || arranging}
+                  onClick={() => fileInputRef.current?.click()}
+                  title="上传文档自动绘图（DOCX / PDF / XLSX / CSV / TXT / MD / JSON，20 MB）；文字将发送到当前 AI 服务"
+                  aria-label="上传文档并生成架构图"
+                >
+                  <Paperclip size={17} />
+                  <span>上传文档</span>
+                </button>
+                <button type="button" className="diagram-chat-send" disabled={sending || analyzingItems || arranging || !chatText.trim()} onClick={() => void handleChatSend()} title="发送架构描述" aria-label="发送架构描述">
+                  {sending ? <Loader2 size={16} className="diagram-chat-spin" /> : <Send size={16} />}
+                </button>
+              </div>
+            </div>
+          </div>
         </aside>
       ) : (
-        <button ref={logButtonRef} type="button" className="diagram-agentlog-reopen" title="显示运行记录" aria-label="显示运行记录" aria-expanded={false} onClick={() => setLogOpen(true)}>
+        <button ref={logButtonRef} type="button" className="diagram-agentlog-reopen" title="打开 AI 架构助手" aria-label="打开 AI 架构助手" aria-expanded={false} aria-controls="diagram-run-log" onClick={() => setLogOpen(true)}>
           {sending || analyzingItems ? <Loader2 size={15} className="diagram-chat-spin" /> : <MessageSquare size={15} />}
         </button>
       )}
@@ -918,71 +1140,25 @@ function DiagramInner({ runId, notify, onStats, onBack, onEnsureRun, onAnalyze, 
             </button>
           </div>
           <div className="diagram-panel-body arch-panel-body">
-            <Toolbox tool={tool} onTool={setTool} onDelete={deleteSelected} canDelete={selCount > 0 && tool === 'select'} />
+            {hasRegistry && compatible && <button type="button" className="diagram-chat-chip" onClick={() => { setFreeEdit(!freeEdit); setTool('select'); }}>
+              {grouped ? '自由编辑图元' : '查看分域架构'}
+            </button>}
+            {selCount === 1 && (
+              <div className="diagram-node-provenance" aria-label="节点来源">
+                <strong>节点来源</strong>
+                <dl><dt>创建者</dt><dd>{authorLabel(selectedShapes[0].created_by)}</dd>
+                  <dt>最后修改者</dt><dd>{authorLabel(selectedShapes[0].last_modified_by)}</dd></dl>
+                {selectedShapes[0].builtInControls?.map(control =>
+                  <p key={control.id}>内置功能 · {control.name}（{control.id}）<br />{control.evidence}</p>)}
+                <label><input type="checkbox" checked={!!selectedShapes[0].user_confirmed} onChange={e=>void commitShapes(shapes.map(s=>s.id===selectedIds[0]?{...s,user_confirmed:e.target.checked}:s))}/>已人工确认</label>
+                <details><summary>锁定字段</summary>{['text','nodeKind','assetCode','category','parentId','isTargetItem','isTargetDomain','isBoundaryInterface','ca','cb','arrowDir','x','y','w','h'].map(f=><label key={f}>
+                  <input type="checkbox" checked={selectedShapes[0].locked_fields?.includes(f)??false} onChange={e=>void commitShapes(shapes.map(s=>s.id===selectedIds[0]?{...s,locked_fields:e.target.checked?[...(s.locked_fields??[]),f]:(s.locked_fields??[]).filter(v=>v!==f)}:s))}/>{f}</label>)}</details>
+              </div>
+            )}
+            <Toolbox tool={tool} onTool={next => { setTool(next); if (next !== 'select') setFreeEdit(true); }} onDelete={deleteSelected} canDelete={selCount > 0 && tool === 'select'} />
           </div>
         </aside>
       )}
-
-      {/* ------------------------ chat ------------------------ */}
-      <div className="diagram-chat-wrap" ref={chatWrapRef} style={{ bottom: 16 }}>
-        {activeFile && (
-          <div className="diagram-upload-status" role="status">
-            <Loader2 size={14} className="diagram-chat-spin" />
-            <span>{activeFile}</span>
-            <small>正在解析并生成架构图…</small>
-          </div>
-        )}
-        <div className="diagram-chat-chips">
-          {CHIP_EXAMPLES.map(chip => (
-            <button key={chip.label} type="button" className="diagram-chat-chip" disabled={sending}
-              title={chip.prompt} onClick={() => { setChatText(chip.prompt); chatInputRef.current?.focus(); }}>
-              {chip.label}
-            </button>
-          ))}
-        </div>
-        <div className="diagram-chat">
-          <input
-            ref={fileInputRef}
-            type="file"
-            accept=".docx,.pdf,.xlsx,.csv,.txt,.md,.json"
-            hidden
-            onChange={(event) => {
-              const file = event.currentTarget.files?.[0];
-              event.currentTarget.value = '';
-              if (file) void handleDocumentUpload(file);
-            }}
-          />
-          <button
-            type="button"
-            className="diagram-chat-upload"
-            disabled={sending || analyzingItems || arranging}
-            onClick={() => fileInputRef.current?.click()}
-            title="上传文档自动绘图（DOCX / PDF / XLSX / CSV / TXT / MD / JSON，20 MB）；文字将发送到当前 AI 服务"
-            aria-label="上传文档并生成架构图"
-          >
-            <Paperclip size={17} />
-            <span>上传文档</span>
-          </button>
-          <MessageSquare size={16} className="diagram-chat-icon" />
-          <input
-            ref={chatInputRef}
-            className="diagram-chat-input"
-            placeholder={SUGGEST}
-            value={chatText}
-            onChange={(e) => setChatText(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter' && !e.shiftKey) {
-                e.preventDefault();
-                void handleChatSend();
-              }
-            }}
-            disabled={sending}
-          />
-          <button type="button" className="diagram-chat-send" disabled={sending || analyzingItems || arranging || !chatText.trim()} onClick={() => void handleChatSend()} title="让 AI 绘制架构草图">
-            {sending ? <Loader2 size={16} className="diagram-chat-spin" /> : <Send size={16} />}
-          </button>
-        </div>
-      </div>
 
       {/* ------------------------ toast ------------------------ */}
       {!notify && toast && <div className="toast toast--visible">{toast}</div>}
@@ -1020,7 +1196,14 @@ export default function Diagram() {
         notify={undefined}
         onBack={() => navigate('/projects')}
         onAnalyze={handleAnalyze}
-        onNext={() => navigate('/workspace', { state: runId ? { loadRunId: runId, startAt: 1 } : { startAt: 1 } })}
+        onNext={async diagram => {
+          if (diagram.shapes.some(s => s.flowType === 'component')) {
+            const diagramAssets = await taraApi.diagramAssets({ diagram, runId });
+            navigate('/workspace', { state: { loadRunId: runId, diagramAssets, startAt: 2 } });
+          } else {
+            navigate('/workspace', { state: { loadRunId: runId, startAt: 1 } });
+          }
+        }}
       />
     </div>
   );

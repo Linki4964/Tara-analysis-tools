@@ -3,6 +3,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
+from backend.api.architecture import router as architecture_router
 from backend.api.routes import router
 from backend.core.config import get_settings
 from backend.core.database import close_db, init_db
@@ -29,3 +30,5 @@ app.add_middleware(
 )
 
 app.include_router(router, prefix=settings.api_prefix)
+
+app.include_router(architecture_router, prefix=settings.api_prefix)
