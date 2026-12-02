@@ -15,14 +15,14 @@ async function readDiagramStream<T>(body: ReadableStream<Uint8Array>, report: Di
       for (const line of lines) {
         if (!line.trim()) continue;
         const event = JSON.parse(line);
-        if (event.type === 'error') throw new Error(event.message || '架构生成失败');
+        if (event.type === 'error') throw new Error(event.message || '请求处理失败');
         if (event.type === 'result' && event.result) return event.result as T;
         if (event.type !== 'progress' || !['step', 'ok', 'model'].includes(event.kind) || typeof event.text !== 'string') {
-          throw new Error('架构生成返回了无效的进度记录');
+          throw new Error('服务返回了无效的进度记录');
         }
         report(event.kind, event.text);
       }
-      if (done) throw new Error('生成连接已中断，尚未收到完整架构图');
+      if (done) throw new Error('连接已中断，尚未收到完整结果');
     }
   } finally {
     await reader.cancel().catch(() => undefined);

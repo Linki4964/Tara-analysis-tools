@@ -7,6 +7,7 @@ configured (DATABASE_URL is unset), so callers don't need to branch.
 from __future__ import annotations
 
 import json
+import re
 from typing import Any, Optional
 
 from backend.core.database import get_pool
@@ -56,6 +57,122 @@ async def save_step_result(
             json.dumps(result_data, ensure_ascii=False),
         )
         return True
+
+
+def merge_attack_path_batch(previous, project_name, threat_id, prefix, batch_paths, failure):
+    """Replace only the successful threat's paths and keep earlier checkpoints."""
+    paths = list(previous.get("attackPaths") or [])
+    skipped = [item for item in previous.get("skippedThreats", []) if item["threatId"] != threat_id]
+    result = {**previous, "projectName": project_name, "attackPaths": paths, "skippedThreats": skipped}
+    if failure is not None:
+        skipped.append(failure)
+        return result
+
+    existing = [path for path in paths if path.get("relatedThreats") == [threat_id]]
+    sequence = max(
+        (int(match.group(1)) for path in paths
+         if (match := re.search(r"(?:_|-)([0-9]+)$", str(path.get("attackPathId") or "")))),
+        default=0,
+    )
+    sequence = max(sequence, previous.get("lastAttackPathSequence", 0))
+    updated = []
+    for index, path in enumerate(batch_paths):
+        if index < len(existing) and existing[index].get("attackPathId"):
+            path_id = existing[index]["attackPathId"]
+        else:
+            sequence += 1
+            path_id = f"AP_AS_{prefix}_{sequence:03d}"
+        updated.append({**path, "attackPathId": path_id})
+
+    result["attackPaths"] = [path for path in paths if path.get("relatedThreats") != [threat_id]] + updated
+    result["lastAttackPathSequence"] = sequence
+    return result
+
+
+async def _save_analysis_batch(run_id, step_number, step_name, merge):
+    """Serialize same-run updates so concurrent requests never drop saved results."""
+    pool = await get_pool()
+    if pool is None:
+        raise RuntimeError("数据库未配置")
+    async with pool.acquire() as conn, conn.transaction():
+        if not await conn.fetchval("SELECT 1 FROM runs WHERE id = $1 FOR UPDATE", run_id):
+            raise RuntimeError("项目记录不存在")
+        previous = await conn.fetchval(
+            "SELECT result_data FROM step_results WHERE run_id = $1 AND step_number = $2", run_id, step_number
+        )
+        if isinstance(previous, str):
+            previous = json.loads(previous)
+        result = merge(previous or {})
+        await conn.execute(
+            """
+            INSERT INTO step_results (run_id, step_number, step_name, result_data)
+            VALUES ($1, $2, $3, $4)
+            ON CONFLICT (run_id, step_number)
+            DO UPDATE SET result_data = EXCLUDED.result_data, created_at = now()
+            """,
+            run_id,
+            step_number,
+            step_name,
+            json.dumps(result, ensure_ascii=False),
+        )
+        return result
+
+
+async def save_asset_damage_scenarios(run_id, source_assets, updated_assets):
+    def merge(previous):
+        stored = previous.get("assets") or source_assets
+        if stored != source_assets:
+            raise ValueError("项目中的资产已更新，请重新载入后生成损害场景。")
+        return {**previous, "assets": updated_assets}
+
+    return await _save_analysis_batch(run_id, 2, "assets", merge)
+
+
+async def save_attack_path_batch(run_id, project_name, threat_id, prefix, batch_paths, failure):
+    return await _save_analysis_batch(run_id, 4, "attack_paths", lambda previous: merge_attack_path_batch(
+        previous, project_name, threat_id, prefix, batch_paths, failure,
+    ))
+
+
+def merge_risk_treatment_batch(previous, project_name, path_id, treatments, failure):
+    existing = previous.get("riskTreatments") or []
+    skipped = [item for item in previous.get("skippedPaths", []) if item["attackPathId"] != path_id]
+    result = {**previous, "projectName": project_name, "riskTreatments": existing, "skippedPaths": skipped}
+    if failure is not None:
+        skipped.append(failure)
+        return result
+    previous_treatments = [item for item in existing if item.get("relatedAttackPath") == path_id]
+    sequence = max(
+        (int(match.group(1)) for item in existing
+         if (match := re.fullmatch(r"RT-([0-9]+)", str(item.get("treatmentId") or "")))),
+        default=0,
+    )
+    sequence = max(sequence, previous.get("lastRiskTreatmentSequence", 0))
+    updated = []
+    for index, item in enumerate(treatments):
+        prior = previous_treatments[index] if index < len(previous_treatments) else {}
+        if re.fullmatch(r"RT-[0-9]+", str(prior.get("treatmentId") or "")):
+            treatment_id = prior["treatmentId"]
+        else:
+            sequence += 1
+            treatment_id = f"RT-{sequence:03d}"
+        treatment = {**item, "treatmentId": treatment_id}
+        if treatment["treatmentDecision"] != "Accept":
+            suffix = treatment_id.split("-", 1)[1]
+            for key, prefix in (("cybersecurityGoalId", "CsGO"), ("cybersecurityClaimId", "CsCL")):
+                context = re.fullmatch(prefix + r"_([A-Za-z0-9]+)_[0-9]+", str(item.get(key) or ""))
+                tag = context.group(1) if context else "TARA"
+                treatment[key] = f"{prefix}_{tag}_{suffix}"
+        updated.append(treatment)
+    result["riskTreatments"] = [item for item in existing if item.get("relatedAttackPath") != path_id] + updated
+    result["lastRiskTreatmentSequence"] = sequence
+    return result
+
+
+async def save_risk_treatment_batch(run_id, project_name, path_id, treatments, failure):
+    return await _save_analysis_batch(run_id, 5, "risk_treatments", lambda previous: merge_risk_treatment_batch(
+        previous, project_name, path_id, treatments, failure,
+    ))
 
 
 async def complete_run(run_id: str) -> bool:

@@ -2,8 +2,9 @@ export type SecurityProperties = {
   confidentiality: boolean;
   integrity: boolean;
   availability: boolean;
-  authenticity: boolean;
 };
+
+export type CiaProperty = keyof SecurityProperties;
 
 export type UploadedDocument = {
   success: boolean;
@@ -120,6 +121,12 @@ export type AttackFeasibilityDimensions = {
 
 // ---- Attack Path (AP_) ----
 
+export type SkippedAttackThreat = {
+  threatId: string;
+  threatName: string;
+  reason: string;
+};
+
 export type AttackPath = {
   attackPathId: string;          // e.g. AP_AS_Da_001
   attackPathName: string;
@@ -165,7 +172,16 @@ export type AttackPath = {
 
 // ---- Risk Treatment (with CsGO / CsCL) ----
 
+export type SkippedRiskPath = {
+  attackPathId: string;
+  attackPathName: string;
+  reason: string;
+};
+
 export type RiskTreatment = {
+  impactLevelScore?: number;
+  impactLevel?: string;
+  damageImpactTotal?: number | null;
   treatmentId: string;
   relatedAttackPath: string;       // e.g. AP_AS_Da_001
   relatedThreatId?: string;        // e.g. CsTS_AS_Da_001

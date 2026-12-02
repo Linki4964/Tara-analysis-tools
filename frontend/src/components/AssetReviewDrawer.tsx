@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { AlertTriangle, Check, ChevronDown, ChevronRight, ClipboardList, Loader2, Plus, Scan, Trash2, X } from 'lucide-react';
-import type { Asset } from '../types/tara';
+import type { Asset, CiaProperty } from '../types/tara';
+import AssetCiaProperties, { ciaProperties } from './AssetCiaProperties';
 import { ASSET_GROUPS, assetGroup, assetGroupCounts, type AssetReviewFilter, type ReviewAssetFocus } from '../diagram/assetReview';
 
 export type AssetReviewStatus =
@@ -18,11 +19,13 @@ interface Props {
   onAdd: () => void;
   onRemove: (index: number) => void;
   onChange: (index: number, field: keyof Asset, value: string) => void;
+  onPropertyChange: (index: number, property: CiaProperty, enabled: boolean) => void;
+  saving: boolean;
   onConfirm: () => void;
 }
 
 export default function AssetReviewDrawer({ assets, status, confirmed, canvasLink, matchCount, onHighlight,
-  onClose, onAdd, onRemove, onChange, onConfirm }: Props) {
+  onClose, onAdd, onRemove, onChange, onPropertyChange, saving, onConfirm }: Props) {
   const [filter, setFilter] = useState<AssetReviewFilter>('全部');
   const [expanded, setExpanded] = useState<number | null>(null);
   const [hovered, setHovered] = useState<number | null>(null);
@@ -111,25 +114,33 @@ export default function AssetReviewDrawer({ assets, status, confirmed, canvasLin
                     <span className={`asset-review-type asset-review-type--${ASSET_GROUPS.indexOf(group)}`}>{group}</span>
                     <span className="asset-review-row-info"><span className="asset-review-name">{asset.assetName || '未命名资产'}</span>
                       <span className="asset-review-id" title={asset.assetId}>{asset.assetId || '—'}</span></span>
+                    <AssetCiaProperties asset={asset} compact />
                     {open ? <ChevronDown className="asset-review-caret" size={15} /> : <ChevronRight className="asset-review-caret" size={15} />}
                   </button>
-                  <button className="asset-review-remove" type="button" aria-label={`删除 ${asset.assetName}`} title="删除资产草稿" onClick={() => remove(index)}><Trash2 size={15} /></button>
+                  <button className="asset-review-remove" type="button" disabled={saving} aria-label={`删除 ${asset.assetName}`} title="删除资产草稿" onClick={() => remove(index)}><Trash2 size={15} /></button>
                 </div>
                 {open && <div className="asset-review-detail" id={`asset-review-detail-${index}`}>
-                  <label>资产名称<input className="form-input" aria-label={`资产 ${index + 1} 名称`} value={asset.assetName} onChange={event => onChange(index, 'assetName', event.target.value)} /></label>
+                  <label>资产名称<input disabled={saving} className="form-input" aria-label={`资产 ${index + 1} 名称`} value={asset.assetName} onChange={event => onChange(index, 'assetName', event.target.value)} /></label>
                   <div className="asset-review-row">
-                    <label>编号<input className="form-input" aria-label={`资产 ${index + 1} 编号`} value={asset.assetId} onChange={event => onChange(index, 'assetId', event.target.value)} /></label>
-                    <label>类型<input className="form-input" aria-label={`资产 ${index + 1} 类型`} value={asset.assetType} onChange={event => onChange(index, 'assetType', event.target.value)} /></label>
+                    <label>编号<input disabled={saving} className="form-input" aria-label={`资产 ${index + 1} 编号`} value={asset.assetId} onChange={event => onChange(index, 'assetId', event.target.value)} /></label>
+                    <label>类型<input disabled={saving} className="form-input" aria-label={`资产 ${index + 1} 类型`} value={asset.assetType} onChange={event => onChange(index, 'assetType', event.target.value)} /></label>
                   </div>
-                  <label>资产描述<textarea className="form-textarea form-textarea--small" rows={3} aria-label={`资产 ${index + 1} 描述`} value={asset.description} onChange={event => onChange(index, 'description', event.target.value)} /></label>
+                  <div className="asset-review-property-fields" role="group" aria-label="CIA 属性">
+                    {ciaProperties.map(([property, label]) => <label key={property}>
+                      <input type="checkbox" checked={asset.securityProperties?.[property] === true} disabled={saving}
+                        onChange={event => onPropertyChange(index, property, event.target.checked)} />
+                      {label}
+                    </label>)}
+                  </div>
+                  <label>资产描述<textarea disabled={saving} className="form-textarea form-textarea--small" rows={3} aria-label={`资产 ${index + 1} 描述`} value={asset.description} onChange={event => onChange(index, 'description', event.target.value)} /></label>
                 </div>}
               </section>
             );
           })}
         </div>
         <div className="asset-review-actions">
-          <button className="btn-export btn-export--secondary" type="button" onClick={add}><Plus size={16} /> 新增资产</button>
-          <button className="btn-export" type="button" onClick={onConfirm} disabled={!assets.length || confirmed}><Check size={16} /> {confirmed ? '已确认' : `确认 ${assets.length} 项`}</button>
+          <button className="btn-export btn-export--secondary" type="button" disabled={saving} onClick={add}><Plus size={16} /> 新增资产</button>
+          <button className="btn-export" type="button" onClick={onConfirm} disabled={!assets.length || confirmed || saving}><Check size={16} /> {confirmed ? '已确认' : `确认 ${assets.length} 项`}</button>
         </div>
       </>}
     </aside>

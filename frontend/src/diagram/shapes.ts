@@ -587,8 +587,7 @@ export function shortFlowLabel(full: string): string {
 }
 
 export function flowCaption(s: DrawShape, compact: boolean) {
-  const label = compact ? shortFlowLabel(s.text || '') : s.text;
-  return s.relationStatus === 'candidate' ? ['待确认', label].filter(Boolean).join(' · ') : label;
+  return compact ? shortFlowLabel(s.text) : s.text;
 }
 
 export function edgeLabels(shapes: DrawShape[]): Map<string, EdgeLabel> {
@@ -604,7 +603,7 @@ export function edgeLabels(shapes: DrawShape[]): Map<string, EdgeLabel> {
   const arrows = shapes.filter(s => s.kind === 'arrow');
   const paths = new Map(arrows.map(s => [s.id, arrowPolylinePoints(s)]));
   for (const s of arrows) {
-    if (!s.text && s.relationStatus !== 'candidate') continue;
+    if (!s.text) continue;
     const font = s.fontSize || 12;
     const isDomainEdge = s.ca && s.cb && components.has(s.ca) && components.has(s.cb);
     const lines = edgeLabelLines(flowCaption(s, !!isDomainEdge), font);

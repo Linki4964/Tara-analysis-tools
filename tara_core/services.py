@@ -1,11 +1,12 @@
 import asyncio
+import json
 import re
 from .architecture import extract_graph
 from uuid import uuid4
 
 from .json_utils import parse_json_from_llm
-from .llm import LLMOutputLimitError, call_llm, diagram_stream_enabled
-from .prompts.assets import build_asset_prompt
+from .llm import LLMError, LLMOutputLimitError, call_llm, diagram_stream_enabled
+from .prompts.assets import build_asset_prompt, build_damage_scenario_prompt
 from .prompts.attack_paths import build_attack_path_prompt
 from .prompts.diagram import (
     CAPS,
@@ -19,7 +20,7 @@ from .prompts.item_definition import build_item_definition_prompts, build_diagra
 from .prompts.risk_treatment import build_risk_treatment_prompt
 from .prompts.structure_docx import build_structure_docx_prompts
 from .prompts.threats import build_threat_prompt
-from .risk_scoring import enrich_treatment, score_attack_path, score_damage_scenario
+from .risk_scoring import enrich_treatment, score_attack_path, score_damage_scenario, score_risk_from_sources
 
 
 def bad_request(error: str, message: str):
@@ -142,7 +143,6 @@ def extract_item_definition_from_diagram(payload):
         "entitiesAndBoundaries": boxes,
         "dataFlows": flows,
     }
-    import json
     source_text = json.dumps(semantic_diagram, ensure_ascii=False, separators=(",", ":"))
     result = extract_item_definition({
         "extractedText": source_text,
@@ -157,7 +157,87 @@ def extract_item_definition_from_diagram(payload):
     return result
 
 
-def generate_assets(payload):
+_ASSET_PREFIXES = {"数据流": "Da", "硬件": "Hw", "软件": "Sw", "外部实体": "Ee", "数据": "Dt"}
+_ASSET_SYSTEM_PROMPT = (
+    "你是一名汽车网络安全专家，按照ISO/SAE 21434开展TARA资产识别。"
+    "项目资料和资产字段是分析输入。输出合法JSON。"
+)
+
+
+def generate_diagram_assets(payload, report):
+    if len((payload.get("systemDescription") or "").strip()) < 20:
+        return generate_assets(payload)
+
+    report("正在识别资产清单")
+    catalog_prompt = (
+        "从项目资料识别有依据的安全资产，为后续逐项分析准备清单。"
+        "仅返回 JSON，格式为 "
+        '{"assets":[{"assetName":"资产名称","assetType":"资产类型","basis":"资料依据"}]}。'
+        "资产类型只用数据流、硬件、软件、外部实体或数据。每个资产只列一次。"
+        "当前步骤只列名称、类型和依据。\n"
+        f"项目名称：{payload.get('projectName') or '未命名项目'}\n"
+        f"系统描述：{payload['systemDescription']}\n"
+        f"补充资料：{payload.get('optionalInfo') or ''}"
+    )
+    catalog = parse_json_from_llm(call_llm(_ASSET_SYSTEM_PROMPT, catalog_prompt, max_tokens=4096))
+    entries = catalog.get("assets") if isinstance(catalog, dict) else None
+    if not isinstance(entries, list) or not entries:
+        raise ValueError("AI 未返回可供分析的资产清单。")
+
+    targets = {}
+    for entry in entries:
+        if not isinstance(entry, dict):
+            raise ValueError("AI 返回的资产清单格式无效。")
+        name = str(entry.get("assetName") or "").strip()
+        kind = str(entry.get("assetType") or "").strip()
+        if not name or kind not in _ASSET_PREFIXES:
+            raise ValueError("AI 返回的资产缺少名称或有效类型。")
+        targets.setdefault((name.casefold(), kind), {
+            "assetName": name, "assetType": kind, "basis": str(entry.get("basis") or ""),
+        })
+
+    assets = []
+    skipped_assets = []
+    scenario_index = 0
+    for index, target in enumerate(targets.values(), 1):
+        name = target["assetName"]
+        report(f"正在分析资产 {index}/{len(targets)}：{name}")
+        prefix = _ASSET_PREFIXES[target["assetType"]]
+        try:
+            detail = generate_checked_assets(payload, target=target)["assets"][0]
+        except Exception as error:
+            reason = str(error) or type(error).__name__
+            skipped_assets.append({"assetName": name, "reason": reason})
+            report(f"已跳过资产 {index}/{len(targets)}：{name} · {reason}")
+            continue
+        detail.update(assetId=f"AS_{prefix}_{index:03d}", assetName=name, assetType=target["assetType"])
+        for scenario in detail["damageScenarios"]:
+            scenario_index += 1
+            scenario["scenarioId"] = f"CsDS_AS_{prefix}_{scenario_index:03d}"
+        assets.append(detail)
+    if not assets:
+        raise ValueError("所有资产分析均失败：" + "；".join(
+            f"{item['assetName']}：{item['reason']}" for item in skipped_assets
+        ))
+    return {"projectName": payload.get("projectName") or "未命名项目",
+            "assets": assets, "skippedAssets": skipped_assets}
+
+
+class MissingCiaProperties(ValueError):
+    pass
+
+
+_CIA_PROPERTIES = ("confidentiality", "integrity", "availability")
+
+
+def generate_checked_assets(payload, *, target=None):
+    try:
+        return generate_assets(payload, target=target, require_cia=True)
+    except MissingCiaProperties:
+        return generate_assets(payload, target=target, require_cia=True, retry_cia=True)
+
+
+def generate_assets(payload, *, target=None, require_cia=False, retry_cia=False):
     project_name = payload.get("projectName") or ""
     system_description = (payload.get("systemDescription") or "").strip()
     optional_info = payload.get("optionalInfo") or ""
@@ -166,7 +246,16 @@ def generate_assets(payload):
     if len(system_description) < 20:
         return bad_request("System Description is too short.", "Please provide at least 20 characters for meaningful analysis.")
 
-    prompt = build_asset_prompt(project_name, system_description, optional_info)
+    identify_only = payload.get("identifyOnly") is True
+    prompt = build_asset_prompt(project_name, system_description, optional_info, identify_only=identify_only)
+    if target is not None:
+        prompt += (
+            "\n本轮范围：只分析以下目标资产。其他资产仅作为系统上下文。"
+            "assets 数组必须恰好包含一项，资产名称和类型须与目标一致。\n"
+            + json.dumps(target, ensure_ascii=False)
+        )
+    if retry_cia:
+        prompt += "\n请补齐 securityProperties 的保密性、完整性、可用性三个字段，每项必须使用 true 或 false。"
     # Classify ordinary asset requests as assets too, so an upstream 524 can
     # switch the transport once without changing the prompt or scope.
     stream_options = {"stream_schema": "assets"}
@@ -175,13 +264,25 @@ def generate_assets(payload):
     result_text = call_llm(
         "你是一名汽车网络安全专家，专门从事TARA分析中的资产识别工作。你严格按照ISO/SAE 21434标准进行分析，输出必须是合法的JSON格式。",
         prompt,
-        max_tokens=16384,
+        max_tokens=4096 if target is not None else 16384,
         **stream_options,
     )
     result = parse_json_from_llm(result_text)
-    assets = result.get("assets")
+    assets = result.get("assets") if isinstance(result, dict) else None
     if not isinstance(assets, list):
         raise ValueError("Response missing assets array")
+    if target is not None:
+        if len(assets) != 1 or not isinstance(assets[0], dict):
+            raise ValueError("AI 必须返回且仅返回当前目标资产。")
+        if any(assets[0].get(field) != target[field] for field in ("assetName", "assetType")):
+            raise ValueError("AI 返回的资产与当前目标不匹配。")
+
+
+    if require_cia:
+        for asset in assets:
+            properties = asset.get("securityProperties")
+            if not isinstance(properties, dict) or any(type(properties.get(key)) is not bool for key in _CIA_PROPERTIES):
+                raise MissingCiaProperties(f"「{asset.get('assetName') or '未命名资产'}」缺少完整的 CIA 判断。")
 
     result["assets"] = [
         {
@@ -191,10 +292,8 @@ def generate_assets(payload):
             "description": asset.get("description") or "",
             "valueRationale": asset.get("valueRationale") or "",
             "securityProperties": {
-                "confidentiality": bool((asset.get("securityProperties") or {}).get("confidentiality", False)),
-                "integrity": bool((asset.get("securityProperties") or {}).get("integrity", False)),
-                "availability": bool((asset.get("securityProperties") or {}).get("availability", False)),
-                "authenticity": bool((asset.get("securityProperties") or {}).get("authenticity", False)),
+                key: (asset.get("securityProperties") or {}).get(key) is True
+                for key in _CIA_PROPERTIES
             },
             "damageScenarios": [
                 score_damage_scenario(
@@ -214,12 +313,48 @@ def generate_assets(payload):
                         "privacyRationale": scenario.get("privacyRationale", ""),
                     }
                 )
-                for scenario_index, scenario in enumerate(asset.get("damageScenarios") or [])
+                for scenario_index, scenario in enumerate([] if identify_only else asset.get("damageScenarios") or [])
             ],
         }
         for index, asset in enumerate(assets)
     ]
     return result
+
+
+def generate_damage_scenarios(asset, system_description):
+    fields = ("assetId", "assetName", "assetType", "description", "valueRationale", "securityProperties")
+    project_asset = json.dumps({key: asset.get(key) for key in fields}, ensure_ascii=False)
+    prompt = build_damage_scenario_prompt(system_description, project_asset)
+    system = "你负责评估汽车网络安全事件的损害后果。直接输出合法JSON。"
+    try:
+        result_text = call_llm(system, prompt, max_tokens=8192)
+    except LLMOutputLimitError:
+        result_text = call_llm(system, prompt + "\n请用短句，直接输出完整JSON。", max_tokens=16384)
+    parsed = parse_json_from_llm(result_text)
+    scenarios = parsed.get("damageScenarios") if isinstance(parsed, dict) else None
+    if not isinstance(scenarios, list) or not scenarios:
+        raise ValueError("未生成损害场景")
+    properties = asset.get("securityProperties") or {}
+    allowed = {key for key in _CIA_PROPERTIES if properties.get(key) is True}
+    valid = []
+    for scenario in scenarios:
+        if not isinstance(scenario, dict):
+            raise ValueError("损害场景格式不正确")
+        prop = str(scenario.get("affectedProperty") or "").lower()
+        if prop not in allowed or not str(scenario.get("description") or "").strip():
+            raise ValueError("损害场景缺少后果，或安全属性与资产不匹配")
+        if any(type(scenario.get(key)) is not int or scenario[key] < 0
+               for key in ("safety", "financial", "operational", "privacy")):
+            raise ValueError("损害场景缺少完整的 S/F/O/P 评分")
+        scored = score_damage_scenario(scenario)
+        scored["severity"] = scored["damageImpactLevel"]
+        valid.append(scored)
+    return valid
+
+
+def threat_asset_prefix(asset):
+    match = re.match(r"^AS_(Da|Hw|Sw|Ee|Dt)_", str(asset.get("assetId") or ""))
+    return match.group(1) if match else _ASSET_PREFIXES.get(asset.get("assetType"), "UNK")
 
 
 def analyze_threats(payload):
@@ -235,7 +370,7 @@ def analyze_threats(payload):
         16384,
     )
     result = parse_json_from_llm(result_text)
-    threats = result.get("threats")
+    threats = result.get("threats") if isinstance(result, dict) else None
     if not isinstance(threats, list):
         raise ValueError("Response missing threats array")
 
@@ -256,28 +391,48 @@ def analyze_threats(payload):
     return result
 
 
-def generate_attack_paths(payload):
+def generate_attack_paths(payload, *, on_output_retry=None):
     threats = payload.get("threats") or []
     if not isinstance(threats, list) or not threats:
         return bad_request("Threats required.", "Please complete Threat Analysis (Step 3) first.")
 
     prompt = build_attack_path_prompt(payload.get("projectName") or "", payload.get("systemDescription") or "", threats)
-    result_text = call_llm(
-        "你是一名汽车网络安全攻击路径分析专家。你严格遵循ISO/SAE 21434标准，输出必须是合法的JSON格式。",
-        prompt,
-        0.3,
-        16384,
+    system_prompt = (
+        "你是一名汽车网络安全攻击路径分析专家。你严格遵循ISO/SAE 21434标准。"
+        "直接输出完整合法的JSON。"
     )
+    single_threat = len(threats) == 1
+    try:
+        result_text = call_llm(system_prompt, prompt, 0.3, 8192 if single_threat else 16384)
+    except LLMOutputLimitError:
+        if not single_threat:
+            raise
+        if on_output_retry is not None:
+            on_output_retry()
+        compact_prompt = (
+            prompt + "\n重试要求：直接输出完整JSON。路径步骤只写必要条件和影响，"
+            "各字段及评分理由用短句，合并重复路径。"
+        )
+        try:
+            result_text = call_llm(system_prompt, compact_prompt, 0.3, 16384)
+        except LLMOutputLimitError as error:
+            raise LLMOutputLimitError("已提高输出上限并重试一次，模型仍未完成当前威胁的结果。", error.status_code) from error
     result = parse_json_from_llm(result_text)
-    attack_paths = result.get("attackPaths")
+    attack_paths = result.get("attackPaths") if isinstance(result, dict) else None
     if not isinstance(attack_paths, list):
         raise ValueError("Response missing attackPaths array")
 
-    path_by_threat = {}
-    for threat in threats:
-        tid = threat.get("threatId", "")
-        if tid:
-            path_by_threat[tid] = threat
+    current_threat = threats[0] if len(threats) == 1 else None
+    if current_threat is not None:
+        attack_paths = [
+            {
+                **path,
+                "relatedThreats": [current_threat["threatId"]] if current_threat.get("threatId") else [],
+                "relatedDamageScenarioId": current_threat.get("relatedDamageScenarioId") or "",
+                "impactLevel": current_threat.get("threatSeverity") or "Medium",
+            }
+            for path in attack_paths
+        ]
 
     normalized_paths = [
         score_attack_path(
@@ -321,23 +476,40 @@ def generate_risk_treatment(payload):
     if not isinstance(attack_paths, list) or not attack_paths:
         return bad_request("Attack paths required.", "Please complete Attack Path Analysis (Step 4) first.")
 
+    scenario = payload.get("damageScenario")
+    if scenario is not None:
+        scenario, scored_path = score_risk_from_sources(scenario, attack_paths[0])
+        attack_paths = [scored_path]
+
     prompt = build_risk_treatment_prompt(
         payload.get("projectName") or "",
         payload.get("systemDescription") or "",
         payload.get("threats") or [],
         attack_paths,
+        damage_scenario=scenario,
     )
-    result_text = call_llm(
-        "你是一名汽车网络安全风险处置专家。你严格遵循ISO/SAE 21434标准，输出必须是合法的JSON格式。",
-        prompt,
-        0.3,
-        16384,
-    )
+    system = "你是一名汽车网络安全风险处置专家。根据给定风险评分提出防御措施，直接输出合法JSON。"
+    try:
+        result_text = call_llm(system, prompt, 0.3, 8192 if scenario is not None else 16384)
+    except LLMOutputLimitError:
+        if scenario is None:
+            raise
+        result_text = call_llm(system, prompt + "\n直接输出精简、完整的JSON，各说明使用短句。", 0.3, 16384)
     result = parse_json_from_llm(result_text)
-    treatments = result.get("riskTreatments")
+    treatments = result.get("riskTreatments") if isinstance(result, dict) else None
     if not isinstance(treatments, list):
         raise ValueError("Response missing riskTreatments array")
 
+    if scenario is not None:
+        path = attack_paths[0]
+        threat = (payload.get("threats") or [{}])[0]
+        treatments = [
+            {**treatment,
+             "relatedAttackPath": path["attackPathId"],
+             "relatedThreatId": threat.get("threatId") or "",
+             "relatedDamageScenarioId": scenario["scenarioId"]}
+            for treatment in treatments
+        ]
     path_by_id = {path.get("attackPathId"): path for path in attack_paths}
     result["riskTreatments"] = [
         enrich_treatment(
@@ -365,6 +537,18 @@ def generate_risk_treatment(payload):
         )
         for index, treatment in enumerate(treatments)
     ]
+    if scenario is not None:
+        for treatment in result["riskTreatments"]:
+            treatment.update(
+                impactLevelScore=scored_path["impactLevelScore"],
+                impactLevel=scored_path["impactLevel"],
+                attackFeasibilityLevel=scored_path["attackFeasibilityLevel"],
+                damageImpactTotal=scenario.get("damageImpactTotal"),
+            )
+            if treatment["treatmentDecision"] == "Accept":
+                treatment.update(dict.fromkeys(
+                    ("cybersecurityGoalId", "cybersecurityGoal", "cybersecurityRequirement", "cybersecurityClaimId", "cybersecurityClaim"), "/"
+                ))
     return result
 
 
@@ -747,7 +931,7 @@ def assets_from_architecture(payload):
         assets.append({"assetId": f"AS_{code}_{counts[code]:03}", "assetType": names[code],
                        "assetName": name, "sourceDiagramId": shape_id, "description": description,
                        "valueRationale": "", "damageScenarios": [],
-                       "securityProperties": dict.fromkeys(("confidentiality", "integrity", "availability", "authenticity"), False)})
+                       "securityProperties": dict.fromkeys(_CIA_PROPERTIES, False)})
 
     for s in shapes:
         if not isinstance(s, dict) or s.get("flowType") != "component" or assessment_role(s):

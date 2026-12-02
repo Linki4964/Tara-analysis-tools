@@ -254,7 +254,7 @@ function DiagramInner({ runId, notify, onStats, onBack, onEnsureRun, onAnalyze, 
   const hidden = useMemo(() => new Set(check?.roles || []), [check]);
   const candidates = useMemo(() => new Set(check?.candidates.map(c => c.id)), [check]);
   const view = useMemo(() => resolveConnectors(shapes.filter(s => !hidden.has(s.id) && !s.isAssessmentRole))
-    .map(s => check && s.flowType === 'component' ? {...s, orphan:check.isolated.includes(s.id), isTargetItem:s.id === check.target} : candidates.has(s.id) ? {...s, relationStatus:'candidate' as const} : s), [shapes, hidden, check, candidates]);
+    .map(s => check && s.flowType === 'component' ? {...s, isTargetItem:s.id === check.target} : candidates.has(s.id) ? {...s, relationStatus:'candidate' as const} : s), [shapes, hidden, check, candidates]);
   const analysisShapes = useMemo(() => view.filter(s => s.relationStatus !== 'candidate'), [view]);
   const reviewHighlightIds = useMemo(() => matchAssetToShapes(itemRecognitionOpen && focusedItem
     ? { assetName: focusedItem.itemName, assetType: '' } : null, view), [itemRecognitionOpen, focusedItem, view]);

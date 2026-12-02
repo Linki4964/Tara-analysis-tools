@@ -100,7 +100,7 @@ const assetTypes = ['数据流','硬件','软件','外部实体','数据'];
 const sampleAssets: Asset[] = Array.from({length:21}, (_,i) => ({
   assetId:`AS-${i}`, assetName:`Component ${i}`,
   assetType:assetTypes[i % assetTypes.length],description:'Review description',valueRationale:'',
-  securityProperties:{confidentiality:false,integrity:false,availability:false,authenticity:false},damageScenarios:[],
+  securityProperties:{confidentiality:false,integrity:false,availability:false},damageScenarios:[],
 }));
 const textDraft = buildLocalItemDraft('Sample', matchingBoard);
 assert.ok(textDraft.includes('Temperature sensor') && textDraft.includes('Display') && textDraft.includes('Temperature readings'));
@@ -113,13 +113,13 @@ assert.equal(counts.数据流,5);
 assert.equal(counts.硬件,4);
 const noop = () => {};
 const reviewHtml = renderToStaticMarkup(<AssetReviewDrawer assets={sampleAssets} status={null} confirmed={false} canvasLink={true}
-  matchCount={null} onHighlight={noop} onClose={noop} onAdd={noop} onRemove={noop} onChange={noop} onConfirm={noop} />);
+  matchCount={null} onHighlight={noop} onClose={noop} onAdd={noop} onRemove={noop} onChange={noop} onPropertyChange={noop} saving={false} onConfirm={noop} />);
 assert.equal((reviewHtml.match(/class="asset-review-compact-row"/g) ?? []).length,21, 'all assets render in compact rows');
 assert.ok(!reviewHtml.includes('<textarea'), 'all rows are collapsed by default');
 assert.equal((reviewHtml.match(/aria-expanded="false"/g) ?? []).length,21);
 assert.ok(reviewHtml.includes('确认 21 项') && reviewHtml.includes('全部'), 'review badge and count rendered');
 const loadingHtml = renderToStaticMarkup(<AssetReviewDrawer assets={sampleAssets} status={{kind:'loading',progressId:'test',detail:'等待结果',elapsedSeconds:30}}
-  confirmed={false} canvasLink={true} matchCount={null} onHighlight={noop} onClose={noop} onAdd={noop} onRemove={noop} onChange={noop} onConfirm={noop}/>);
+  confirmed={false} canvasLink={true} matchCount={null} onHighlight={noop} onClose={noop} onAdd={noop} onRemove={noop} onChange={noop} onPropertyChange={noop} saving={false} onConfirm={noop}/>);
 assert.ok(!loadingHtml.includes('class="asset-review-compact-row"') && !loadingHtml.includes('确认 21 项'), 'loading does not show previous data as current review');
 
 const model: ArchModel = {

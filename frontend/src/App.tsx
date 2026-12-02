@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import { useLocation, useNavigate } from 'react-router-dom';
 import {
@@ -8,6 +8,7 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
+  ChevronUp,
   Copy,
   Download,
   FileJson,
@@ -27,30 +28,32 @@ import {
 import { taraApi } from './api/taraApi';
 import { DiagramEmbed, type DiagramDocument, type DiagramAnalyzeProgress, type DiagramAnalyzeResult } from './pages/Diagram';
 import AssetReviewDrawer, { type AssetReviewStatus } from './components/AssetReviewDrawer';
+import AssetCiaProperties from './components/AssetCiaProperties';
 import DefensiveReviewPanel from './components/DefensiveReviewPanel';
 import { buildLocalItemDraft } from './diagram/localItemDraft';
-import type { ApiProvider, Asset, AttackPath, Health, ItemDefinition, RiskTreatment, Threat, UploadedDocument } from './types/tara';
+import type { ApiProvider, Asset, AttackPath, CiaProperty, Health, ItemDefinition, RiskTreatment, SkippedAttackThreat, SkippedRiskPath, Threat, UploadedDocument } from './types/tara';
 import './styles.css';
 
 const EMPTY_ITEM_DEFINITIONS: ItemDefinition[] = [];
 const ignoreAssetHighlight = () => {};
 
-type Step = 0 | 1 | 2 | 3 | 4 | 5;
+type Step = 0 | 1 | 2 | 3 | 4 | 5 | 6;
 type JsonKey = 'assets' | 'threats' | 'attackPaths' | 'riskTreatments';
 
 /** Clamp an arbitrary navigation hint (e.g. `startAt`) into a valid Step. */
 function clampStep(value: number | undefined): Step {
   const n = Math.floor(Number.isFinite(value) ? (value as number) : 0);
-  return Math.max(0, Math.min(5, n)) as Step;
+  return Math.max(0, Math.min(6, n)) as Step;
 }
 
 const steps: Array<{ id: Step; label: string }> = [
   { id: 0, label: '结构图' },
   { id: 1, label: '相关项定义' },
   { id: 2, label: '资产识别' },
-  { id: 3, label: '威胁分析' },
-  { id: 4, label: '攻击路径' },
-  { id: 5, label: '风险处置' }
+  { id: 3, label: '损害场景' },
+  { id: 4, label: '威胁分析' },
+  { id: 5, label: '攻击路径' },
+  { id: 6, label: '风险处置' }
 ];
 
 const PROVIDER_SHORT: Record<ApiProvider, string> = {
@@ -94,6 +97,7 @@ export default function App() {
   const [threatContext, setThreatContext] = useState('');
   const [assets, setAssets] = useState<Asset[]>([]);
   const [pendingAssets, setPendingAssets] = useState<Asset[]>([]);
+  const inlineAssetSaving = useRef(false);
   const [showAssetReview, setShowAssetReview] = useState(false);
   const [assetReviewStatus, setAssetReviewStatus] = useState<AssetReviewStatus | null>(null);
   const [assetReviewStage, setAssetReviewStage] = useState<'none' | 'draft' | 'confirmed'>('none');
@@ -101,7 +105,9 @@ export default function App() {
 
   const [threats, setThreats] = useState<Threat[]>([]);
   const [attackPaths, setAttackPaths] = useState<AttackPath[]>([]);
+  const [skippedAttackThreats, setSkippedAttackThreats] = useState<SkippedAttackThreat[]>([]);
   const [riskTreatments, setRiskTreatments] = useState<RiskTreatment[]>([]);
+  const [skippedRiskPaths, setSkippedRiskPaths] = useState<SkippedRiskPath[]>([]);
 
   // True when the backend has no database configured (DATABASE_URL unset), so
   // nothing created in this session can actually be persisted.
@@ -221,19 +227,30 @@ export default function App() {
           if (Array.isArray(data.assets)) {
             setAssets(data.assets as Asset[]);
             setPendingAssets(data.assets as Asset[]);
-            setAssetReviewStage('draft');
+            setAssetReviewStage(data.confirmed === true ? 'confirmed' : 'draft');
           }
         }
         if (step.step_number === 3 && data.threats) setThreats(data.threats as Threat[]);
-        if (step.step_number === 4 && data.attackPaths) setAttackPaths(data.attackPaths as AttackPath[]);
-        if (step.step_number === 5 && data.riskTreatments) setRiskTreatments(data.riskTreatments as RiskTreatment[]);
+        if (step.step_number === 4 && Array.isArray(data.attackPaths)) {
+          setAttackPaths(data.attackPaths as AttackPath[]);
+          setSkippedAttackThreats(Array.isArray(data.skippedThreats) ? data.skippedThreats as SkippedAttackThreat[] : []);
+        }
+        if (step.step_number === 5 && Array.isArray(data.riskTreatments)) {
+          const skipped = Array.isArray(data.skippedPaths) ? data.skippedPaths as SkippedRiskPath[] : [];
+          const failedIds = new Set(skipped.map(item => item.attackPathId));
+          setRiskTreatments((data.riskTreatments as RiskTreatment[]).filter(item => !failedIds.has(item.relatedAttackPath)));
+          setSkippedRiskPaths(skipped);
+        }
       }
       // Jump to the deepest completed step; otherwise honour startAt (e.g. enter at step 1).
       let deepest = 0;
       for (const s of run.steps) {
         if (s.step_number >= 1 && s.step_number <= 5 && s.step_number > deepest) deepest = s.step_number;
       }
-      setCurrentStep((deepest > 0 ? deepest : startAt) as Step);
+      const hasDamageScenarios = run.steps.some(step => step.step_number === 2 &&
+        (step.result_data.assets as Asset[] | undefined)?.some(asset => asset.damageScenarios?.length));
+      const restored = deepest >= 3 ? deepest + 1 : deepest === 2 && hasDamageScenarios ? 3 : deepest;
+      setCurrentStep(restored > 0 ? clampStep(restored) : startAt);
       setToast(deepest > 0 ? '已加载历史记录' : startAt > 0 ? '已进入 TARA 向导，请继续第 1 步' : '已加载历史记录');
     }).catch(() => {
       // Backend unavailable / run missing: still allow continuing from the requested step.
@@ -244,13 +261,18 @@ export default function App() {
     });
   }, [location.state]);
 
+  const damageScenarioCount = assets.reduce((total, asset) => total + (asset.damageScenarios?.length ?? 0), 0);
+  const pendingDamageAssets = assets.filter(assetNeedsDamageScenarios);
+  const damageScenariosReady = damageScenarioCount > 0;
+
   const stepDone = (step: Step) => {
     if (step === 0) return diagramNodeCount > 0;
     if (step === 1) return Boolean(itemDefinition);
     if (step === 2) return assets.length > 0;
-    if (step === 3) return threats.length > 0;
-    if (step === 4) return attackPaths.length > 0;
-    if (step === 5) return riskTreatments.length > 0;
+    if (step === 3) return damageScenariosReady;
+    if (step === 4) return threats.length > 0;
+    if (step === 5) return attackPaths.length > 0;
+    if (step === 6) return riskTreatments.length > 0;
     return false;
   };
 
@@ -422,6 +444,7 @@ export default function App() {
         systemDescription: description,
         runId: runId || undefined,
         fromDiagram: true,
+        identifyOnly: true,
         progressId,
       });
       if (!Array.isArray(assetData.assets)) throw new Error("后端未返回有效的资产数组。");
@@ -491,10 +514,16 @@ export default function App() {
   }
 
   async function updateItem(updated: ItemDefinition) {
-    const nextItems = items.map(item => item.itemId === updated.itemId ? updated : item);
+    const existing = items.some(item => item.itemId === updated.itemId);
+    const nextItems = existing
+      ? items.map(item => item.itemId === updated.itemId ? updated : item)
+      : [...items, updated];
+    const description = existing ? itemDescription(nextItems)
+      : [itemDefinition, itemDescription([updated])].filter(Boolean).join('\n\n');
     setBusy('正在保存相关项...');
     try {
-      await saveItemResults(nextItems, itemDescription(nextItems), currentRunId);
+      const runId = currentRunId ?? await ensureRun(projectName);
+      await saveItemResults(nextItems, description, runId);
     } finally {
       setBusy('');
     }
@@ -516,7 +545,7 @@ export default function App() {
       '正在分析系统并识别资产...',
       async () => {
         const runId = await ensureRun(projectName);
-        return taraApi.generateAssets({ projectName, systemDescription, runId: runId || undefined, fromDiagram: diagramItemSource });
+        return taraApi.generateAssets({ projectName, systemDescription, runId: runId || undefined, fromDiagram: diagramItemSource, identifyOnly: true });
       },
       (data) => {
         setPendingAssets(data.assets || []);
@@ -528,11 +557,47 @@ export default function App() {
     );
   }
 
+  async function saveInlineAsset(index: number, fields: Partial<Asset>): Promise<boolean> {
+    if (busy || inlineAssetSaving.current) return false;
+    const draft = assetReviewStage === 'draft';
+    const source = draft ? pendingAssets : assets;
+    if (!source[index]) return false;
+    const updated = source.map((asset, position) => position === index ? { ...asset, ...fields } : asset);
+    if (draft) {
+      setPendingAssets(current => current.map((asset, position) => position === index ? { ...asset, ...fields } : asset));
+      return true;
+    }
+
+    inlineAssetSaving.current = true;
+    setError('');
+    setBusy('正在保存资产...');
+    try {
+      const saved = currentRunId ? (await taraApi.saveAssets(currentRunId, updated)).assets : updated;
+      setAssets(saved);
+      setPendingAssets(saved);
+      setAssetReviewStage('confirmed');
+      return true;
+    } catch (error) {
+      setError(error instanceof Error ? error.message : '保存资产失败。');
+      return false;
+    } finally {
+      inlineAssetSaving.current = false;
+      setBusy('');
+    }
+  }
+
   function updatePendingAsset(index: number, field: keyof Asset, value: string) {
     setAssetReviewStage("draft");
     setPendingAssets((current) => current.map((asset, assetIndex) => (
       assetIndex === index ? { ...asset, [field]: value } : asset
     )));
+  }
+
+  function updatePendingProperty(index: number, property: CiaProperty, enabled: boolean) {
+    setAssetReviewStage('draft');
+    setPendingAssets(current => current.map((asset, assetIndex) => assetIndex === index
+      ? { ...asset, securityProperties: { ...asset.securityProperties, [property]: enabled } }
+      : asset));
   }
 
   function removePendingAsset(index: number) {
@@ -548,33 +613,60 @@ export default function App() {
       assetType: '数据',
       description: '',
       valueRationale: '',
-      securityProperties: { confidentiality: false, integrity: false, availability: false, authenticity: false },
+      securityProperties: { confidentiality: false, integrity: false, availability: false },
       damageScenarios: [],
     }]);
   }
 
-  function confirmAssets() {
+  async function confirmAssets() {
     if (!pendingAssets.length) {
       setError('请至少保留一个资产后再确认。');
       return;
     }
-    setAssets(pendingAssets);
-    setAssetReviewStage("confirmed");
-    setShowAssetReview(false);
-    void persistAfterStep(2, 'assets');
-    setToast(`已确认 ${pendingAssets.length} 个资产，可进入下一步。`);
+    if (busy) return;
+    setBusy('正在保存资产...');
+    setError('');
+    try {
+      const saved = currentRunId ? (await taraApi.saveAssets(currentRunId, pendingAssets)).assets : pendingAssets;
+      setAssets(saved);
+      setPendingAssets(saved);
+      setAssetReviewStage('confirmed');
+      setShowAssetReview(false);
+      setToast(`已确认 ${pendingAssets.length} 个资产，可进入下一步。`);
+    } catch (error) {
+      setError(error instanceof Error ? error.message : '保存资产失败。');
+    } finally {
+      setBusy('');
+    }
+  }
+
+  function handleGenerateDamageScenarios() {
+    run(
+      '正在生成损害场景...',
+      async () => {
+        const runId = await ensureRun(projectName);
+        return taraApi.generateDamageScenarios(
+          { systemDescription, assets, runId: runId || undefined }, (_, text) => setBusy(text),
+        );
+      },
+      (data) => {
+        setAssets(data.assets);
+        setPendingAssets(data.assets);
+      }
+    );
   }
 
   function handleAnalyzeThreats() {
+    if (!damageScenariosReady) return;
     run(
-      '正在分析威胁和损害场景...',
+      '正在分析威胁场景...',
       async () => {
         const runId = await ensureRun(projectName);
-        return taraApi.analyzeThreats({ projectName, systemDescription: `${systemDescription}\n\n${threatContext}`.trim(), assets, runId: runId || undefined });
+        return taraApi.analyzeThreats({ projectName, systemDescription: `${systemDescription}\n\n${threatContext}`.trim(), assets: assets.filter(asset => asset.damageScenarios?.length), runId: runId || undefined }, (_, text) => setBusy(text));
       },
       (data) => {
         setThreats(data.threats || []);
-        setCurrentStep(4);
+        setCurrentStep(5);
         void persistAfterStep(3, 'threats');
       }
     );
@@ -585,17 +677,20 @@ export default function App() {
       '正在构建攻击路径...',
       async () => {
         const runId = await ensureRun(projectName);
-        return taraApi.generateAttackPaths({ projectName, systemDescription, assets, threats, runId: runId || undefined });
+        return taraApi.generateAttackPaths({ projectName, systemDescription, assets, threats, runId: runId || undefined }, (_, text) => setBusy(text));
       },
       (data) => {
         setAttackPaths(data.attackPaths || []);
-        setCurrentStep(5);
-        void persistAfterStep(4, 'attack_paths');
+        const skipped = data.skippedThreats ?? [];
+        setSkippedAttackThreats(skipped);
+        if (data.attackPaths?.length && !skipped.length) setCurrentStep(6);
+        if (skipped.length) setToast(`已跳过 ${skipped.length} 条威胁`);
       }
     );
   }
 
   async function handleExportExcel() {
+    if (busy) return;
     setBusy('正在导出 Excel...');
     setError('');
     try {
@@ -620,12 +715,17 @@ export default function App() {
       '正在生成风险处置方案...',
       async () => {
         const runId = await ensureRun(projectName);
-        return taraApi.generateRiskTreatment({ projectName, systemDescription, assets, threats, attackPaths, runId: runId || undefined });
+        return taraApi.generateRiskTreatment({ projectName, systemDescription, assets, threats, attackPaths, runId: runId || undefined }, (_, text) => setBusy(text));
       },
       (data) => {
-        setRiskTreatments(data.riskTreatments || []);
-        setShowExportModal(true);
-        void persistAfterStep(5, 'risk_treatments');
+        const treatments = data.riskTreatments ?? [];
+        const skipped = data.skippedPaths ?? [];
+        setRiskTreatments(treatments);
+        setSkippedRiskPaths(skipped);
+        if (treatments.length && !skipped.length) {
+          setShowExportModal(true);
+          if (!skippedAttackThreats.length) void persistAfterStep(5, 'risk_treatments');
+        }
       }
     );
   }
@@ -664,22 +764,35 @@ export default function App() {
       const assetData = await taraApi.generateAssets({
         projectName,
         systemDescription: nextSystemDescription,
+        identifyOnly: true,
         runId: runId || undefined,
       });
-      const nextAssets = assetData.assets || [];
-      setAssets(nextAssets);
+      const identifiedAssets = assetData.assets || [];
+      setAssets(identifiedAssets);
+      setPendingAssets(identifiedAssets);
       setCurrentStep(3);
 
-      setBusy('正在分析威胁和损害场景...');
+      setBusy('正在生成损害场景...');
+      const { assets: nextAssets } = await taraApi.generateDamageScenarios({
+        systemDescription: nextSystemDescription, assets: identifiedAssets, runId: runId || undefined,
+      }, (_, text) => setBusy(text));
+      setAssets(nextAssets);
+      setPendingAssets(nextAssets);
+      if (!nextAssets.some(asset => asset.damageScenarios?.length)) {
+        throw new Error('尚无损害场景，请检查资产的安全属性。');
+      }
+      setCurrentStep(4);
+
+      setBusy('正在分析威胁场景...');
       const threatData = await taraApi.analyzeThreats({
         projectName,
         systemDescription: `${nextSystemDescription}\n\n${threatContext}`.trim(),
-        assets: nextAssets,
+        assets: nextAssets.filter(asset => asset.damageScenarios?.length),
         runId: runId || undefined,
-      });
+      }, (_, text) => setBusy(text));
       const nextThreats = threatData.threats || [];
       setThreats(nextThreats);
-      setCurrentStep(4);
+      setCurrentStep(5);
 
       setBusy('正在构建攻击路径...');
       const attackPathData = await taraApi.generateAttackPaths({
@@ -688,10 +801,13 @@ export default function App() {
         assets: nextAssets,
         threats: nextThreats,
         runId: runId || undefined,
-      });
+      }, (_, text) => setBusy(text));
       const nextAttackPaths = attackPathData.attackPaths || [];
       setAttackPaths(nextAttackPaths);
-      setCurrentStep(5);
+      const skipped = attackPathData.skippedThreats ?? [];
+      setSkippedAttackThreats(skipped);
+      if (!nextAttackPaths.length) return;
+      setCurrentStep(6);
 
       setBusy('正在生成风险处置方案...');
       const treatmentData = await taraApi.generateRiskTreatment({
@@ -701,10 +817,16 @@ export default function App() {
         threats: nextThreats,
         attackPaths: nextAttackPaths,
         runId: runId || undefined,
-      });
+      }, (_, text) => setBusy(text));
+      const skippedRisks = treatmentData.skippedPaths ?? [];
       setRiskTreatments(treatmentData.riskTreatments || []);
+      setSkippedRiskPaths(skippedRisks);
 
-      if (runId) {
+      if (skippedRisks.length) {
+        setToast(`风险处置跳过了 ${skippedRisks.length} 条路径`);
+      } else if (skipped.length) {
+        setToast(`已完成可用路径的风险处置，跳过了 ${skipped.length} 条威胁`);
+      } else if (runId) {
         await taraApi.completeRun(runId);
         setToast('完整分析已完成并保存');
       } else {
@@ -718,25 +840,14 @@ export default function App() {
     }
   }
 
-  function exportJson(key: JsonKey | 'full') {
-    const payload =
-      key === 'full'
-        ? { projectName, generatedAt: new Date().toISOString(), itemDefinition, assets, threats, attackPaths, riskTreatments }
-        : { projectName, [key]: { assets, threats, attackPaths, riskTreatments }[key] };
-    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
-    const link = window.document.createElement('a');
-    link.href = URL.createObjectURL(blob);
-    link.download = `${(projectName || 'tara').replace(/[^a-zA-Z0-9_-]/g, '_')}_${key}.json`;
-    link.click();
-    URL.revokeObjectURL(link.href);
-    setToast('JSON 已导出');
-  }
-
   function copyJson(key: JsonKey) {
     const payload = { projectName, [key]: { assets, threats, attackPaths, riskTreatments }[key] };
     navigator.clipboard?.writeText(JSON.stringify(payload, null, 2));
     setToast('JSON 已复制');
   }
+
+  const resultActions = (jsonKey: JsonKey) => <ExportBar jsonKey={jsonKey}
+    onExportReport={handleExportExcel} onCopy={copyJson} exportDisabled={Boolean(busy)} />;
 
   return (
     <div className="template-shell">
@@ -874,6 +985,30 @@ export default function App() {
             数据库未配置，本次分析不会保存到项目列表。请在项目根目录的 <code>.env</code> 中设置
             <code> DATABASE_URL</code> 并重启后端。
           </span>
+        </div>
+      )}
+
+      {(currentStep === 5 || currentStep === 6) && skippedAttackThreats.length > 0 && (
+        <div className="inline-alert inline-alert--warning">
+          <AlertTriangle size={16} />
+          <details>
+            <summary>攻击路径分析跳过了 {skippedAttackThreats.length} 条威胁</summary>
+            <ul>{skippedAttackThreats.map(threat => (
+              <li key={threat.threatId}>{threat.threatName}（{threat.threatId}） · {threat.reason}</li>
+            ))}</ul>
+          </details>
+        </div>
+      )}
+
+      {currentStep === 6 && skippedRiskPaths.length > 0 && (
+        <div className="inline-alert inline-alert--warning">
+          <AlertTriangle size={16} />
+          <details>
+            <summary>风险处置跳过了 {skippedRiskPaths.length} 条路径</summary>
+            <ul>{skippedRiskPaths.map(path => (
+              <li key={path.attackPathId}>{path.attackPathName}（{path.attackPathId}） · {path.reason}</li>
+            ))}</ul>
+          </details>
         </div>
       )}
 
@@ -1049,16 +1184,22 @@ export default function App() {
                 <AssetReviewDrawer assets={pendingAssets} status={assetReviewStatus}
                   confirmed={assetReviewStage === 'confirmed'} canvasLink={false} matchCount={null}
                   onHighlight={ignoreAssetHighlight} onClose={() => setShowAssetReview(false)}
-                  onAdd={addPendingAsset} onRemove={removePendingAsset} onChange={updatePendingAsset} onConfirm={confirmAssets} />
+                  onAdd={addPendingAsset} onRemove={removePendingAsset} onChange={updatePendingAsset} onPropertyChange={updatePendingProperty} saving={Boolean(busy)} onConfirm={() => void confirmAssets()} />
               ) : (
                 <div className="panel-body panel-body-results">
-                  {reviewState !== 'none' && (
-                    <button className="btn-link asset-identification-review" type="button" onClick={() => setShowAssetReview(true)}>
-                      {reviewState === 'confirmed' ? '查看已确认资产' : '打开资产审核'}
-                    </button>
+                  {assetReviewStage === 'draft' && (
+                    <div className="asset-identification-review asset-result-draft-actions">
+                      <button className="btn-link" type="button" disabled={Boolean(busy)} onClick={() => {
+                        setAssetReviewStatus(null);
+                        setShowAssetReview(true);
+                      }}>打开资产审核</button>
+                      <button className="btn-export btn-export--small" type="button"
+                        disabled={Boolean(busy) || !pendingAssets.length} onClick={() => void confirmAssets()}>确认资产</button>
+                    </div>
                   )}
                   <BusyBlock busy={busy} match={['正在分析系统并识别资产...']} />
-                  <AssetResults assets={assets} onExport={exportJson} onCopy={copyJson} />
+                  <AssetResults assets={assetReviewStage === 'draft' ? pendingAssets : assets} editingDisabled={Boolean(busy)}
+                    draft={assetReviewStage === 'draft'} onEdit={saveInlineAsset} actions={resultActions('assets')} />
                 </div>
               )}
             </div>
@@ -1067,31 +1208,56 @@ export default function App() {
 
         {currentStep === 3 && (
           <StepPanel
+            leftTitle="损害场景"
+            leftSubtitle="评估资产安全属性受损后的影响"
+            rightTitle="损害场景"
+            rightSubtitle={`共 ${damageScenarioCount} 个损害场景`}
+            left={
+              <>
+                <ContextSummary title={`${pendingDamageAssets.length} 个资产待分析`}
+                  lines={pendingDamageAssets.slice(0, 8).map(asset => asset.assetName)} />
+                <button className="btn-generate" type="button" onClick={handleGenerateDamageScenarios}
+                  disabled={Boolean(busy) || !pendingDamageAssets.length || reviewState === 'draft'}>
+                  <Activity size={20} /> 生成损害场景
+                </button>
+                <button className="btn-generate btn-generate--secondary" type="button" onClick={() => setCurrentStep(4)}
+                  disabled={Boolean(busy) || !damageScenariosReady}>
+                  进入威胁分析 <ChevronRight size={20} />
+                </button>
+                <BusyBlock busy={busy} match={[busy.startsWith('正在生成损害场景') ? busy : '']} />
+              </>
+            }
+            right={<DamageScenarioResults assets={assets} />}
+          />
+        )}
+
+        {currentStep === 4 && (
+          <StepPanel
             leftTitle="威胁分析"
             leftSubtitle="使用 STRIDE 模型分析每个资产面临的威胁"
-            rightTitle="威胁与损害场景"
+            rightTitle="威胁场景"
             rightSubtitle={threats.length ? `已识别 ${threats.length} 个威胁` : '等待分析...'}
             left={
               <>
-                <ContextSummary title={`已识别 ${assets.length} 个资产`} lines={assets.slice(0, 8).map((asset) => `${asset.assetName} (${asset.assetType})`)} />
+                <ContextSummary title={`已生成 ${damageScenarioCount} 个损害场景`} lines={assets.filter(asset => asset.damageScenarios?.length).slice(0, 8).map(asset => `${asset.assetName} · ${asset.damageScenarios.length} 个场景`)} />
                 <Field label="补充威胁情报（可选）">
                   <textarea className="form-textarea form-textarea--small" rows={3} value={threatContext} onChange={(event) => setThreatContext(event.target.value)} />
                 </Field>
-                <button className="btn-generate" type="button" onClick={handleAnalyzeThreats} disabled={Boolean(busy) || assets.length === 0}>
+                <button className="btn-generate" type="button" onClick={handleAnalyzeThreats} disabled={Boolean(busy) || !damageScenariosReady}>
                   <AlertTriangle size={20} /> 分析威胁场景
                 </button>
                 <button className="btn-generate btn-generate--secondary" type="button" onClick={handleRunFullAnalysis} disabled={Boolean(busy)}>
                   <ShieldCheck size={20} /> 一键重新完整分析
                 </button>
-                <BusyBlock busy={busy} match={['正在分析威胁和损害场景...']} />
+                <BusyBlock busy={busy} match={['正在分析威胁场景...', ...(busy.startsWith('正在分析威胁场景 ·') ? [busy] : [])]} />
                 <DefensiveReviewPanel assets={assets} busy={Boolean(busy)} />
               </>
             }
-            right={<ThreatResults threats={threats} onExport={exportJson} onCopy={copyJson} />}
+            right={<ThreatResults threats={threats} actions={resultActions('threats')} />}
           />
         )}
 
-        {currentStep === 4 && (
+        {currentStep === 5 && (
           <StepPanel
             leftTitle="攻击路径分析"
             leftSubtitle="从攻击者视角分析如何实现威胁"
@@ -1106,14 +1272,14 @@ export default function App() {
                 <button className="btn-generate btn-generate--secondary" type="button" onClick={handleRunFullAnalysis} disabled={Boolean(busy)}>
                   <ShieldCheck size={20} /> 一键重新完整分析
                 </button>
-                <BusyBlock busy={busy} match={['正在构建攻击路径...']} />
+                <BusyBlock busy={busy} match={['正在构建攻击路径...', ...(busy.startsWith('正在构建攻击路径 ·') ? [busy] : [])]} />
               </>
             }
-            right={<AttackPathResults attackPaths={attackPaths} onExport={exportJson} onCopy={copyJson} />}
+            right={<AttackPathResults attackPaths={attackPaths} actions={resultActions('attackPaths')} />}
           />
         )}
 
-        {currentStep === 5 && (
+        {currentStep === 6 && (
           <StepPanel
             leftTitle="风险处置声明"
             leftSubtitle="制定安全控制措施与处置决策"
@@ -1128,10 +1294,10 @@ export default function App() {
                 <button className="btn-generate btn-generate--secondary" type="button" onClick={handleRunFullAnalysis} disabled={Boolean(busy)}>
                   <ShieldCheck size={20} /> 一键重新完整分析
                 </button>
-                <BusyBlock busy={busy} match={['正在生成风险处置方案...']} />
+                <BusyBlock busy={busy} match={['正在生成风险处置方案...', ...(busy.startsWith('正在生成风险处置方案 ·') ? [busy] : [])]} />
               </>
             }
-            right={<RiskTreatmentResults riskTreatments={riskTreatments} onExport={exportJson} onCopy={copyJson} />}
+            right={<RiskTreatmentResults riskTreatments={riskTreatments} actions={resultActions('riskTreatments')} />}
           />
         )}
       </main>
@@ -1234,80 +1400,130 @@ function Step1Result({ items, itemDefinition, structuredDocxJson, filename, busy
 }) {
   const [saving, setSaving] = useState(false);
   const [saveError, setSaveError] = useState('');
+  const [collapsed, setCollapsed] = useState(false);
+  const newDraft = draft && !items.some(item => item.itemId === draft.itemId) ? draft : null;
+
+  function closeEditor() {
+    setCollapsed(false);
+    setDraft(null);
+    setSaveError('');
+  }
+
+  function toggleEditor(item: ItemDefinition) {
+    if (draft?.itemId === item.itemId) {
+      setCollapsed(!collapsed);
+      return;
+    }
+    setSaveError('');
+    setCollapsed(false);
+    setDraft(item);
+  }
+
+  function addItem() {
+    if (newDraft) {
+      toggleEditor(newDraft);
+      return;
+    }
+    const ids = new Set(items.map(item => item.itemId));
+    let sequence = items.length + 1;
+    let itemId = '';
+    do {
+      itemId = 'ITEM-' + String(sequence++).padStart(3, '0');
+    } while (ids.has(itemId));
+    toggleEditor({ itemId, itemName: '', description: '', functions: [] });
+  }
+
   async function save() {
-    if (!draft || !draft.itemName.trim()) return;
+    if (busy || saving || !draft?.itemName.trim()) return;
     setSaving(true);
     setSaveError('');
     try {
       await onSave({ ...draft, itemName: draft.itemName.trim() });
-      setDraft(null);
+      closeEditor();
     } catch (error) {
       setSaveError(error instanceof Error ? error.message : '保存失败');
     } finally {
       setSaving(false);
     }
   }
-  if (!itemDefinition && !structuredDocxJson) {
-    return <Placeholder icon={<FileSearch size={62} />} text="上传文档后，AI 将自动识别相关项并整理系统描述。" />;
+
+  function renderEditor(item: ItemDefinition, editorId: string, isNew = false) {
+    return (
+      <div className="item-def-editor" id={editorId}>
+        <Field label="相关项名称">
+          <input className="form-input" aria-label="相关项名称" value={item.itemName} disabled={saving} autoFocus={isNew}
+            onChange={event => setDraft({ ...item, itemName: event.target.value })} />
+        </Field>
+        <Field label="描述">
+          <textarea className="form-textarea" aria-label="相关项描述" rows={3} value={item.description} disabled={saving}
+            onChange={event => setDraft({ ...item, description: event.target.value })} />
+        </Field>
+        {item.functions.map((fn, index) => (
+          <Field key={fn.functionId} label={'子功能 ' + (index + 1)}>
+            <input className="form-input" aria-label={'子功能名称 ' + (index + 1)} value={fn.functionName} disabled={saving}
+              onChange={event => setDraft({ ...item, functions: item.functions.map((value, i) => i === index ? { ...value, functionName: event.target.value } : value) })} />
+            <textarea className="form-textarea" aria-label={'子功能描述 ' + (index + 1)} rows={2} value={fn.description} disabled={saving}
+              onChange={event => setDraft({ ...item, functions: item.functions.map((value, i) => i === index ? { ...value, description: event.target.value } : value) })} />
+          </Field>
+        ))}
+        {saveError && <p role="alert">{saveError}</p>}
+        <div className="asset-review-actions">
+          <button type="button" className="btn-export btn-export--secondary" disabled={saving} onClick={closeEditor}>取消</button>
+          <button type="button" className="btn-export" disabled={busy || saving || !item.itemName.trim()} onClick={() => void save()}>
+            {isNew ? '新增相关项' : '保存修改'}
+          </button>
+        </div>
+      </div>
+    );
   }
+
   return (
     <div className="result-list">
-      {structuredDocxJson !== null && (
+      {structuredDocxJson != null && (
         <div className="result-card">
           <div className="result-card-header">
-            <span className="result-card-title">
-              <FileJson size={17} /> 结构化 JSON
-            </span>
+            <span className="result-card-title"><FileJson size={17} /> 结构化 JSON</span>
             <span className="result-card-badge badge-asset">{filename || 'document'}</span>
           </div>
           <pre className="structured-json-block">{truncate(JSON.stringify(structuredDocxJson, null, 2), 5000)}</pre>
         </div>
       )}
-      {items.length > 0 && (
-        <div className="item-def-list">
-          <div className="item-def-list-header">
-            <span className="item-def-list-title">相关项列表</span>
-            <span className="item-def-list-count">{items.length} 个相关项</span>
-          </div>
-          {items.map((item) => (
-            draft?.itemId === item.itemId ? (
-              <div className="item-def-card" key={item.itemId}>
-                <Field label="相关项名称">
-                  <input className="form-input" aria-label="相关项名称" value={draft.itemName} disabled={saving}
-                    onChange={event => setDraft({ ...draft, itemName: event.target.value })} />
-                </Field>
-                <Field label="描述">
-                  <textarea className="form-textarea" aria-label="相关项描述" rows={3} value={draft.description} disabled={saving}
-                    onChange={event => setDraft({ ...draft, description: event.target.value })} />
-                </Field>
-                {draft.functions.map((fn, index) => (
-                  <Field key={fn.functionId} label={'子功能 ' + (index + 1)}>
-                    <input className="form-input" aria-label={'子功能名称 ' + (index + 1)} value={fn.functionName} disabled={saving}
-                      onChange={event => setDraft({ ...draft, functions: draft.functions.map((value, i) => i === index ? { ...value, functionName: event.target.value } : value) })} />
-                    <textarea className="form-textarea" aria-label={'子功能描述 ' + (index + 1)} rows={2} value={fn.description} disabled={saving}
-                      onChange={event => setDraft({ ...draft, functions: draft.functions.map((value, i) => i === index ? { ...value, description: event.target.value } : value) })} />
-                  </Field>
-                ))}
-                {saveError && <p role="alert">{saveError}</p>}
-                <div className="asset-review-actions">
-                  <button type="button" className="btn-export btn-export--secondary" disabled={saving} onClick={() => setDraft(null)}>取消</button>
-                  <button type="button" className="btn-export" disabled={busy || saving || !draft.itemName.trim()} onClick={() => void save()}>保存修改</button>
-                </div>
-              </div>
-            ) : (
-              <button className="item-def-card item-def-card-toggle" key={item.itemId} type="button"
-                aria-expanded={false} aria-label={'编辑 ' + item.itemName} disabled={busy || Boolean(draft)}
-                onClick={() => { setSaveError(''); setDraft(item); }}>
+      <div className="item-def-list">
+        <div className="item-def-list-header">
+          <span className="item-def-list-title">相关项列表</span>
+          <span className="item-def-list-count">{items.length} 个相关项</span>
+        </div>
+        {items.map((item, index) => {
+          const activeDraft = draft?.itemId === item.itemId ? draft : null;
+          const expanded = Boolean(activeDraft && !collapsed);
+          const editorId = `item-definition-editor-${index}`;
+          return (
+            <div className="item-def-card item-def-interactive-card" key={item.itemId}>
+              <button className="item-def-card-toggle item-def-card-heading" type="button"
+                aria-expanded={expanded} aria-controls={expanded ? editorId : undefined}
+                aria-label={`${expanded ? '收起' : '展开'} ${item.itemName}`}
+                disabled={busy || saving || Boolean(draft && !activeDraft)} onClick={() => toggleEditor(item)}>
                 <span className="item-def-card-header">
                   <span className="item-def-card-id">{item.itemId}</span>
-                  <span className="item-def-card-name">{item.itemName}</span>
-                  <ChevronDown size={16} />
+                  <span className="item-def-card-name">{activeDraft?.itemName || item.itemName}</span>
+                  {expanded ? <ChevronUp size={16} /> : <ChevronDown size={16} />}
                 </span>
               </button>
-            )
-          ))}
+              {expanded && activeDraft && renderEditor(activeDraft, editorId)}
+            </div>
+          );
+        })}
+        <div className="item-def-card item-def-interactive-card item-def-add-card">
+          <button type="button" className="item-def-card-toggle item-def-card-heading"
+            aria-expanded={Boolean(newDraft && !collapsed)}
+            aria-controls={newDraft && !collapsed ? 'item-definition-new-editor' : undefined}
+            disabled={busy || saving || Boolean(draft && !newDraft)} onClick={addItem}>
+            <span className="item-def-add-label"><Plus size={16} /> 新增相关项</span>
+            {newDraft && !collapsed ? <ChevronUp size={16} /> : <ChevronDown size={16} />}
+          </button>
+          {newDraft && !collapsed && renderEditor(newDraft, 'item-definition-new-editor', true)}
         </div>
-      )}
+      </div>
       {itemDefinition && (
         <details className="item-def-summary" open>
           <summary className="item-def-summary-header">
@@ -1321,72 +1537,162 @@ function Step1Result({ items, itemDefinition, structuredDocxJson, filename, busy
   );
 }
 
-function AssetResults({ assets, onExport, onCopy }: { assets: Asset[]; onExport: (key: JsonKey) => void; onCopy: (key: JsonKey) => void }) {
+function assetNeedsDamageScenarios(asset: Asset) {
+  return !asset.damageScenarios?.length && (
+    asset.securityProperties?.confidentiality === true ||
+    asset.securityProperties?.integrity === true ||
+    asset.securityProperties?.availability === true
+  );
+}
+
+function DamageScenarioResults({ assets }: { assets: Asset[] }) {
+  const analyzed = assets.filter(asset => asset.damageScenarios?.length);
+  if (!analyzed.length) return <Placeholder icon={<Activity size={48} />} text="暂无损害场景。请确认资产及其安全属性后生成。" />;
+  return <div className="result-list">
+    {analyzed.map(asset => (
+      <article className="result-card" key={asset.assetId}>
+        <div className="result-card-header">
+          <div className="result-card-title-row">
+            <span className="result-card-id-tag">{asset.assetId}</span>
+            <span className="result-card-title">{asset.assetName}</span>
+          </div>
+        </div>
+        <div className="damage-scenarios">
+          <div className="damage-scenarios-title">损害场景 ({asset.damageScenarios.length})</div>
+          {asset.damageScenarios.map((scenario) => (
+            <div className="damage-scenario-item" key={scenario.scenarioId || scenario.scenarioName}>
+              <div className="damage-scenario-header">
+                <span className="damage-scenario-id">{scenario.scenarioId || '-'}</span>
+                <span className="damage-scenario-name">{scenario.scenarioName}</span>
+                <SeverityBadge value={scenario.damageImpactLevel || scenario.severity} />
+                <span className="result-card-badge badge-stride">{scenario.affectedProperty}</span>
+              </div>
+              <div className="damage-scenario-desc">{scenario.description}</div>
+              {(scenario.safetyScore !== undefined || scenario.safety !== undefined) && (
+                <div className="sfop-scores">
+                  <span className="sfop-score sfop-s" title={scenario.safetyRationale || ''}>S: {scenario.safetyScore ?? scenario.safety ?? '-'}</span>
+                  <span className="sfop-score sfop-f" title={scenario.financialRationale || ''}>F: {scenario.financialScore ?? scenario.financial ?? '-'}</span>
+                  <span className="sfop-score sfop-o" title={scenario.operationalRationale || ''}>O: {scenario.operationalScore ?? scenario.operational ?? '-'}</span>
+                  <span className="sfop-score sfop-p" title={scenario.privacyRationale || ''}>P: {scenario.privacyScore ?? scenario.privacy ?? '-'}</span>
+                  {scenario.damageImpactTotal !== undefined && (
+                    <span className={`sfop-total sfop-total--${(scenario.damageImpactLevel || '').toLowerCase()}`}>
+                      = {scenario.damageImpactTotal} [{scenario.damageImpactLevelLabel || scenario.damageImpactLevel}]
+                    </span>
+                  )}
+                </div>
+              )}
+            </div>
+          ))}
+        </div>
+      </article>
+    ))}
+  </div>;
+}
+
+function InlineAssetText({ label, value, className = '', multiline, required, disabled, onSave }: {
+  label: string;
+  value: string;
+  className?: string;
+  multiline?: boolean;
+  required?: boolean;
+  disabled: boolean;
+  onSave: (value: string) => Promise<boolean>;
+}) {
+  const [draft, setDraft] = useState<string | null>(null);
+  const submitting = useRef(false);
+
+  async function commit() {
+    if (draft === null || submitting.current || disabled) return;
+    const next = draft.trim();
+    if ((required && !next) || next === value) {
+      setDraft(null);
+      return;
+    }
+    submitting.current = true;
+    try {
+      if (await onSave(next)) setDraft(null);
+    } finally {
+      submitting.current = false;
+    }
+  }
+
+  if (draft === null) {
+    const startEdit = () => setDraft(value ?? '');
+    return <button className={`asset-inline-text ${className}`} type="button" disabled={disabled}
+      aria-label={`${label}：${value || '未填写'}`} title="双击修改"
+      onDoubleClick={startEdit} onClick={event => { if (event.detail === 0) startEdit(); }}>
+      {value || '—'}
+    </button>;
+  }
+
+  const input = {
+    'aria-label': label,
+    value: draft,
+    readOnly: disabled,
+    onFocus: (event: React.FocusEvent<HTMLInputElement | HTMLTextAreaElement>) => event.currentTarget.select(),
+    onChange: (event: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) => setDraft(event.target.value),
+    onBlur: () => void commit(),
+    onKeyDown: (event: React.KeyboardEvent<HTMLInputElement | HTMLTextAreaElement>) => {
+      if (event.nativeEvent.isComposing) return;
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        setDraft(null);
+      } else if (event.key === 'Enter' && (!multiline || !event.shiftKey)) {
+        event.preventDefault();
+        void commit();
+      }
+    },
+  };
+  return multiline
+    ? <textarea autoFocus className="form-textarea asset-inline-input" rows={3} {...input} />
+    : <input autoFocus className="form-input asset-inline-input" {...input} />;
+}
+
+function AssetResults({ assets, editingDisabled, draft, onEdit, actions }: {
+  assets: Asset[];
+  editingDisabled: boolean;
+  draft: boolean;
+  onEdit: (index: number, fields: Partial<Asset>) => Promise<boolean>;
+  actions: ReactNode;
+}) {
   if (!assets.length) return <Placeholder icon={<Shield size={62} />} text="点击「解析资产」开始识别。" />;
   return (
     <>
       <SummaryBar items={[['资产总数', assets.length], ['资产类型', new Set(assets.map((asset) => asset.assetType)).size]]} />
       <div className="result-list">
-        {assets.map((asset) => (
+        {assets.map((asset, index) => (
           <div className="result-card" key={asset.assetId || asset.assetName}>
-            <div className="result-card-header">
+            <div className="result-card-header asset-result-header">
               <div className="result-card-title-row">
                 <span className="result-card-id-tag">{asset.assetId || '-'}</span>
-                <span className="result-card-title">{asset.assetName}</span>
+                <InlineAssetText className="result-card-title" label="资产名称" value={asset.assetName} required disabled={editingDisabled}
+                  onSave={assetName => onEdit(index, { assetName })} />
               </div>
-              <span className="result-card-badge badge-asset">{asset.assetType}</span>
-            </div>
-            <div className="result-card-desc">{asset.description}</div>
-            <div className="result-card-meta"><strong>保护价值：</strong>{asset.valueRationale}</div>
-            {asset.damageScenarios.length > 0 && (
-              <div className="damage-scenarios">
-                <div className="damage-scenarios-title">损害场景 ({asset.damageScenarios.length})</div>
-                {asset.damageScenarios.map((scenario) => (
-                  <div className="damage-scenario-item" key={scenario.scenarioId || scenario.scenarioName}>
-                    <div className="damage-scenario-header">
-                      <span className="damage-scenario-id">{scenario.scenarioId || '-'}</span>
-                      <span className="damage-scenario-name">{scenario.scenarioName}</span>
-                      <SeverityBadge value={scenario.severity} />
-                      <span className="result-card-badge badge-stride">{scenario.affectedProperty}</span>
-                    </div>
-                    <div className="damage-scenario-desc">{scenario.description}</div>
-                    {(scenario.safetyScore !== undefined || scenario.safety !== undefined) && (
-                      <div className="sfop-scores">
-                        <span className="sfop-score sfop-s" title={scenario.safetyRationale || ''}>S: {scenario.safetyScore ?? scenario.safety ?? '-'}</span>
-                        <span className="sfop-score sfop-f" title={scenario.financialRationale || ''}>F: {scenario.financialScore ?? scenario.financial ?? '-'}</span>
-                        <span className="sfop-score sfop-o" title={scenario.operationalRationale || ''}>O: {scenario.operationalScore ?? scenario.operational ?? '-'}</span>
-                        <span className="sfop-score sfop-p" title={scenario.privacyRationale || ''}>P: {scenario.privacyScore ?? scenario.privacy ?? '-'}</span>
-                        {scenario.damageImpactTotal !== undefined && (
-                          <span className={`sfop-total sfop-total--${(scenario.damageImpactLevel || '').toLowerCase()}`}>
-                            = {scenario.damageImpactTotal} [{scenario.damageImpactLevelLabel || scenario.damageImpactLevel}]
-                          </span>
-                        )}
-                      </div>
-                    )}
-                  </div>
-                ))}
+              <div className="asset-result-type">
+                <InlineAssetText className="result-card-badge badge-asset" label="资产类型" value={asset.assetType} required disabled={editingDisabled}
+                  onSave={assetType => onEdit(index, { assetType })} />
               </div>
-            )}
-            <div className="security-props">
-              {Object.entries({
-                confidentiality: '机密性',
-                integrity: '完整性',
-                availability: '可用性',
-                authenticity: '真实性'
-              }).map(([key, label]) => {
-                const enabled = asset.securityProperties[key as keyof Asset['securityProperties']];
-                return <span className={`security-prop security-prop--${enabled}`} key={key}>{label} {enabled ? '✓' : '-'}</span>;
-              })}
             </div>
+            <div className="result-card-desc">
+              <InlineAssetText label="资产描述" value={asset.description} multiline disabled={editingDisabled}
+                onSave={description => onEdit(index, { description })} />
+            </div>
+            <div className="result-card-meta"><strong>保护价值：</strong>
+              <InlineAssetText label="保护价值" value={asset.valueRationale} multiline disabled={editingDisabled}
+                onSave={valueRationale => onEdit(index, { valueRationale })} />
+            </div>
+            <AssetCiaProperties asset={asset} disabled={editingDisabled} onToggle={(property, enabled) => {
+              void onEdit(index, { securityProperties: { ...asset.securityProperties, [property]: enabled } });
+            }} />
           </div>
         ))}
       </div>
-      <ExportBar jsonKey="assets" onExport={onExport} onCopy={onCopy} />
+      {!draft && actions}
     </>
   );
 }
 
-function ThreatResults({ threats, onExport, onCopy }: { threats: Threat[]; onExport: (key: JsonKey) => void; onCopy: (key: JsonKey) => void }) {
+function ThreatResults({ threats, actions }: { threats: Threat[]; actions: ReactNode }) {
   if (!threats.length) return <Placeholder icon={<AlertTriangle size={62} />} text="完成资产识别后，AI 将使用 STRIDE 模型进行威胁分析。" />;
   return (
     <>
@@ -1409,12 +1715,12 @@ function ThreatResults({ threats, onExport, onCopy }: { threats: Threat[]; onExp
           </div>
         ))}
       </div>
-      <ExportBar jsonKey="threats" onExport={onExport} onCopy={onCopy} />
+      {actions}
     </>
   );
 }
 
-function AttackPathResults({ attackPaths, onExport, onCopy }: { attackPaths: AttackPath[]; onExport: (key: JsonKey) => void; onCopy: (key: JsonKey) => void }) {
+function AttackPathResults({ attackPaths, actions }: { attackPaths: AttackPath[]; actions: ReactNode }) {
   if (!attackPaths.length) return <Placeholder icon={<Map size={62} />} text="完成威胁分析后，AI 将构建从攻击入口到目标资产的攻击链。" />;
   return (
     <>
@@ -1481,12 +1787,12 @@ function AttackPathResults({ attackPaths, onExport, onCopy }: { attackPaths: Att
           </div>
         ))}
       </div>
-      <ExportBar jsonKey="attackPaths" onExport={onExport} onCopy={onCopy} />
+      {actions}
     </>
   );
 }
 
-function RiskTreatmentResults({ riskTreatments, onExport, onCopy }: { riskTreatments: RiskTreatment[]; onExport: (key: JsonKey) => void; onCopy: (key: JsonKey) => void }) {
+function RiskTreatmentResults({ riskTreatments, actions }: { riskTreatments: RiskTreatment[]; actions: ReactNode }) {
   if (!riskTreatments.length) return <Placeholder icon={<ShieldCheck size={62} />} text="完成攻击路径分析后，AI 将制定风险处置措施。" />;
   return (
     <>
@@ -1505,6 +1811,13 @@ function RiskTreatmentResults({ riskTreatments, onExport, onCopy }: { riskTreatm
             </div>
             <div className="result-card-desc">{treatment.controlDescription}</div>
             <div className="result-card-meta"><strong>关联攻击路径：</strong>{treatment.relatedAttackPath}</div>
+            {treatment.relatedDamageScenarioId && <div className="result-card-meta">
+              <strong>关联损害场景：</strong>{treatment.relatedDamageScenarioId}
+            </div>}
+            {treatment.impactLevelScore != null && treatment.attackFeasibilityLevel != null && <div className="result-card-meta">
+              <strong>评分依据：</strong>影响等级 IL-{treatment.impactLevelScore} · 可行性等级 AL-{treatment.attackFeasibilityLevel}
+              {treatment.damageImpactTotal != null && <> · S/F/O/P 总分 {treatment.damageImpactTotal}</>}
+            </div>}
             {treatment.relatedThreatId && <div className="result-card-meta"><strong>关联威胁：</strong><span className="id-reference">{treatment.relatedThreatId}</span></div>}
             {treatment.treatmentDecisionRationale && <div className="result-card-meta"><strong>处置依据：</strong>{treatment.treatmentDecisionRationale}</div>}
             <div className="result-card-meta"><strong>实施优先级：</strong>{treatment.implementationPriority} | <strong>残余风险：</strong>{treatment.residualRisk}</div>
@@ -1539,7 +1852,7 @@ function RiskTreatmentResults({ riskTreatments, onExport, onCopy }: { riskTreatm
           </div>
         ))}
       </div>
-      <ExportBar jsonKey="riskTreatments" onExport={onExport} onCopy={onCopy} />
+      {actions}
     </>
   );
 }
@@ -1560,11 +1873,16 @@ function SummaryBar({ items }: { items: Array<[string, number]> }) {
   );
 }
 
-function ExportBar({ jsonKey, onExport, onCopy }: { jsonKey: JsonKey; onExport: (key: JsonKey) => void; onCopy: (key: JsonKey) => void }) {
+function ExportBar({ jsonKey, onExportReport, onCopy, exportDisabled }: {
+  jsonKey: JsonKey;
+  onExportReport: () => Promise<void>;
+  onCopy: (key: JsonKey) => void;
+  exportDisabled: boolean;
+}) {
   return (
     <div className="export-bar">
-      <button className="btn-export" type="button" onClick={() => onExport(jsonKey)}>
-        <Download size={16} /> 导出 JSON
+      <button className="btn-export" type="button" disabled={exportDisabled} onClick={() => void onExportReport()}>
+        <Download size={16} /> 导出报告
       </button>
       <button className="btn-export btn-export--secondary" type="button" onClick={() => onCopy(jsonKey)}>
         <Copy size={16} /> 复制 JSON

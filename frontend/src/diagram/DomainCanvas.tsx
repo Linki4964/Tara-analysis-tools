@@ -9,7 +9,7 @@ import {
   roundedOrthogonalPath, sanitizeShapes, flowCaption, type DrawShape,
 } from './shapes';
 
-type DiagramNode = Node<{ created_by: DrawShape['created_by']; last_modified_by: DrawShape['last_modified_by']; label: string; orphan: boolean; highlight: boolean; isTargetItem: boolean; isTargetDomain: boolean; isAssessmentRole: boolean; isBoundaryInterface: boolean; taraAssetType?: DrawShape['assetCode'] }>;
+type DiagramNode = Node<{ created_by: DrawShape['created_by']; last_modified_by: DrawShape['last_modified_by']; label: string; highlight: boolean; isTargetItem: boolean; isTargetDomain: boolean; isAssessmentRole: boolean; taraAssetType?: DrawShape['assetCode'] }>;
 
 function VehicleBoundary({ data }: NodeProps<DiagramNode>) {
   return <div className="architecture-vehicle"><strong>{data.label}</strong></div>;
@@ -22,14 +22,12 @@ function Domain({ data }: NodeProps<DiagramNode>) {
 const positions = [['n', Position.Top], ['e', Position.Right], ['s', Position.Bottom], ['w', Position.Left]] as const;
 
 function Component({ data }: NodeProps<DiagramNode>) {
-  const orphan = data.orphan && !data.isAssessmentRole;
-  return <div className={'architecture-component' + (orphan ? ' is-orphan' : '') +
+  return <div className={'architecture-component' +
       (data.isAssessmentRole ? ' is-assessment-role' : '') + (data.isTargetItem ? ' is-target-item' : '') +
       (data.highlight ? ' is-highlighted' : '')}>
     {data.isTargetItem && <b className="architecture-item-badge">分析对象 (Item)</b>}
     <span>{data.label}</span>
-    {data.isAssessmentRole ? <small>外部威胁角色</small> :
-      orphan && <small>{data.isBoundaryInterface ? '接口归属/通信待确认' : '孤立节点 · 待补线'}</small>}
+    {data.isAssessmentRole && <small>外部威胁角色</small>}
     {positions.map(([side, position]) => <Handle key={side} id={side} type="source" position={position}
       isConnectable={!data.isAssessmentRole} />)}
   </div>;
@@ -88,8 +86,8 @@ export default function DomainCanvas({ shapes, reservedIds, viewport, selected, 
         data: {
           created_by: s.created_by, last_modified_by: s.last_modified_by,
           label: s.text, isTargetItem: !!s.isTargetItem, isTargetDomain: !!s.isTargetDomain,
-          isBoundaryInterface: !!s.isBoundaryInterface, isAssessmentRole: !!s.isAssessmentRole,
-          taraAssetType: s.assetCode, orphan: !!s.orphan, highlight: highlighted.includes(s.id),
+          isAssessmentRole: !!s.isAssessmentRole,
+          taraAssetType: s.assetCode, highlight: highlighted.includes(s.id),
         },
       };
     }), [shapes, byId, selected, highlighted]);
@@ -170,7 +168,6 @@ export default function DomainCanvas({ shapes, reservedIds, viewport, selected, 
       <span><i className="target" />分析对象</span>
       <span><i className="vehicle" />整车系统边界</span>
       <span><i className="domain" />功能域 / 信任边界</span>
-      <span><i className="orphan" />孤立节点（待确认）</span>
       <span><i className="role" />外部威胁角色</span>
     </Panel>
   </ReactFlow>;

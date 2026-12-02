@@ -55,6 +55,11 @@ from backend.services.run_store import (
     delete_run,
     get_run,
     list_runs,
+    merge_attack_path_batch,
+    merge_risk_treatment_batch,
+    save_attack_path_batch,
+    save_asset_damage_scenarios,
+    save_risk_treatment_batch,
     rename_project,
     save_step_result,
     update_run_metadata,
@@ -378,6 +383,40 @@ async def save_run_items(run_id: str, payload: dict):
     return {"success": True}
 
 
+@router.post("/runs/{run_id}/assets")
+async def save_run_assets(run_id: str, payload: dict):
+    assets = payload.get("assets")
+    if not isinstance(assets, list) or not assets or any(
+        not isinstance(asset, dict)
+        or not isinstance(asset.get("assetName"), str)
+        or not isinstance(asset.get("securityProperties"), dict)
+        or not isinstance(asset.get("damageScenarios"), list)
+        for asset in assets
+    ):
+        raise HTTPException(422, "Invalid asset inventory")
+    run = await get_run(run_id)
+    if run is None:
+        raise HTTPException(404, "Run not found")
+    previous = next(
+        (step["result_data"] for step in run.get("steps", []) if step["step_number"] == 2),
+        {},
+    )
+    reviewed_assets = [
+        {
+            **{key: value for key, value in asset.items() if key != "securityRatings"},
+            "securityProperties": {
+                key: asset["securityProperties"].get(key) is True
+                for key in ("confidentiality", "integrity", "availability")
+            },
+        }
+        for asset in assets
+    ]
+    result = {**previous, "assets": reviewed_assets, "confirmed": True}
+    if not await save_step_result(run_id, 2, "assets", result):
+        raise HTTPException(503, "Database not available")
+    return {"success": True, "assets": reviewed_assets}
+
+
 @router.post("/runs/{run_id}/complete")
 async def complete_run_route(run_id: str):
     """Mark a run as completed."""
@@ -584,8 +623,18 @@ async def generate_assets(request: AssetRequest):
         else:
             context = await _rag_context(["assets", "golden-cases", "corrections"], payload.get("systemDescription", ""))
         _append_rag(payload, "optionalInfo", context)
-        asset_request_status.update(progress_id, "model", "等待 AI 返回完整资产数据")
-        result = await run_in_threadpool(run_service, services.generate_assets, payload)
+        if from_diagram:
+            loop = asyncio.get_running_loop()
+
+            def report(detail):
+                loop.call_soon_threadsafe(asset_request_status.update, progress_id, "model", detail)
+
+            def analyze_diagram_assets(data):
+                return services.generate_diagram_assets(data, report)
+
+            result = await run_in_threadpool(run_service, analyze_diagram_assets, payload)
+        else:
+            result = await run_in_threadpool(run_service, services.generate_checked_assets, payload)
         if isinstance(result, dict) and result.get("success") is not False:
             asset_request_status.update(progress_id, "saving", "模型响应已返回，正在保存结果")
             await _maybe_save_step(payload.get("runId"), 2, "assets", result)
@@ -598,34 +647,305 @@ async def generate_assets(request: AssetRequest):
         raise
 
 
-@router.post("/analyze-threats")
-async def analyze_threats(request: ThreatRequest):
+def record_skipped_asset(skipped_assets, asset, name, reason, report):
+    skipped_assets.append({"assetId": asset.get("assetId") or "", "assetName": name, "reason": reason})
+    if report:
+        report("step", f"已跳过 {name}：{reason}")
+
+
+def all_assets_failed(skipped_assets):
+    return {"success": False, "statusCode": 502, "skippedAssets": skipped_assets,
+            "message": "所有待分析资产均失败：" + "；".join(
+                f"{item['assetName']}：{item['reason']}" for item in skipped_assets
+            )}
+
+
+async def analyze_damage_scenarios(payload, report=None):
+    assets = payload.get("assets") or []
+    if not assets:
+        return {"success": False, "statusCode": 422, "message": "请先确认资产。"}
+    pending = [
+        index for index, asset in enumerate(assets)
+        if not asset.get("damageScenarios")
+        and any((asset.get("securityProperties") or {}).get(key) is True
+                for key in ("confidentiality", "integrity", "availability"))
+    ]
+    used_ids = {scenario.get("scenarioId") for asset in assets for scenario in (asset.get("damageScenarios") or [])}
+    description = (payload.get("systemDescription") or "")[:12000]
+    run_id = payload.get("runId")
+    current_assets = assets
+    skipped_assets = []
+    sequence = 0
+    for position, index in enumerate(pending, 1):
+        asset = current_assets[index]
+        name = asset.get("assetName") or asset.get("assetId") or str(index + 1)
+        if report:
+            report("step", f"正在生成损害场景 · {position}/{len(pending)} · {name}")
+        try:
+            scenarios = await run_in_threadpool(services.generate_damage_scenarios, asset, description)
+        except Exception as error:
+            record_skipped_asset(skipped_assets, asset, name, str(error) or type(error).__name__, report)
+            continue
+        prefix = services.threat_asset_prefix(asset)
+        for scenario in scenarios:
+            while True:
+                sequence += 1
+                scenario_id = f"CsDS_AS_{prefix}_{sequence:03d}"
+                if scenario_id not in used_ids:
+                    break
+            used_ids.add(scenario_id)
+            scenario["scenarioId"] = scenario_id
+        updated = current_assets.copy()
+        updated[index] = {**asset, "damageScenarios": scenarios}
+        current_assets = updated
+    if skipped_assets and len(skipped_assets) == len(pending):
+        return all_assets_failed(skipped_assets)
+    if run_id and pending:
+        try:
+            await save_asset_damage_scenarios(run_id, assets, current_assets)
+        except Exception as error:
+            return {"success": False, "statusCode": 503, "message": f"损害场景保存失败：{error}"}
+    return {"assets": current_assets, "skippedAssets": skipped_assets}
+
+
+@router.post("/generate-damage-scenarios")
+async def generate_damage_scenarios(request: ThreatRequest, progress: bool = False):
     payload = to_payload(request)
-    _append_rag(payload, "systemDescription", await _rag_context(["damages", "threats", "golden-cases", "corrections"], str(payload.get("assets", ""))))
-    result = run_service(services.analyze_threats, payload)
-    if isinstance(result, dict) and result.get("success") is not False:
-        await _maybe_save_step(payload.get("runId"), 3, "threats", result)
+    if progress:
+        return progress_response(lambda report: analyze_damage_scenarios(payload, report))
+    return service_response(await analyze_damage_scenarios(payload))
+
+
+async def analyze_threat_batches(payload, report=None):
+    assets = payload.get("assets") or []
+    if not assets:
+        return await run_in_threadpool(services.analyze_threats, payload)
+
+    description = payload.get("systemDescription") or ""
+    if len(description) > 12000:
+        description = description[:9000] + "\n…\n" + description[-3000:]
+    threats = []
+    skipped_assets = []
+    for position, asset in enumerate(assets, 1):
+        asset_id = asset.get("assetId") or ""
+        asset_name = asset.get("assetName") or asset_id or f"资产 {position}"
+        current = f"{position}/{len(assets)} · {asset_name}"
+        if report:
+            report("step", f"正在分析威胁场景 · {current}")
+        batch = {**payload, "assets": [asset], "systemDescription": description}
+        context = await _rag_context(["damages", "threats", "golden-cases", "corrections"], str(asset))
+        _append_rag(batch, "systemDescription", context[:6000])
+        try:
+            result = await run_in_threadpool(services.analyze_threats, batch)
+            if result.get("success") is False:
+                record_skipped_asset(skipped_assets, asset, asset_name, result.get("message") or "分析失败", report)
+                continue
+            batch_threats = result["threats"]
+        except Exception as error:
+            record_skipped_asset(skipped_assets, asset, asset_name, str(error) or type(error).__name__, report)
+            continue
+
+        prefix = services.threat_asset_prefix(asset)
+        for threat in batch_threats:
+            threats.append({
+                **threat,
+                "threatId": f"CsTS_AS_{prefix}_{len(threats) + 1:03d}",
+                "targetAsset": asset_id,
+                "targetAssetName": asset_name,
+            })
+
+    if len(skipped_assets) == len(assets):
+        return all_assets_failed(skipped_assets)
+    result = {"projectName": payload.get("projectName") or "未命名项目",
+              "threats": threats, "skippedAssets": skipped_assets}
+    await _maybe_save_step(payload.get("runId"), 3, "threats", result)
     return result
+
+
+@router.post("/analyze-threats")
+async def analyze_threats(request: ThreatRequest, progress: bool = False):
+    payload = to_payload(request)
+    if progress:
+        return progress_response(lambda report: analyze_threat_batches(payload, report))
+    return service_response(await analyze_threat_batches(payload))
+
+
+async def analyze_attack_path_batches(payload, report=None):
+    threats = payload.get("threats") or []
+    if not threats:
+        return await run_in_threadpool(services.generate_attack_paths, payload)
+
+    threat_ids = [str(threat.get("threatId") or "").strip() for threat in threats]
+    if "" in threat_ids or len(set(threat_ids)) != len(threat_ids):
+        return {"success": False, "statusCode": 422, "message": "威胁编号缺失或重复，请先更新威胁分析结果。"}
+
+    description = payload.get("systemDescription") or ""
+    if len(description) > 12000:
+        description = description[:9000] + "\n…\n" + description[-3000:]
+    assets = {str(asset.get("assetId") or ""): asset for asset in (payload.get("assets") or [])}
+    snapshot = {}
+    run_id = payload.get("runId")
+    project_name = payload.get("projectName") or "未命名项目"
+    for position, (threat, threat_id) in enumerate(zip(threats, threat_ids), 1):
+        name = threat.get("threatName") or threat_id
+        current = f"{position}/{len(threats)} · {name}"
+        if report:
+            report("step", f"正在构建攻击路径 · {current}")
+
+        def report_retry():
+            if report:
+                report("step", f"正在构建攻击路径 · {current} · 达到输出上限，正在重试")
+
+        batch_paths = []
+        reason = ""
+        try:
+            result = await run_in_threadpool(services.generate_attack_paths, {
+                "projectName": project_name,
+                "systemDescription": description,
+                "threats": [threat],
+            }, on_output_retry=report_retry)
+            if result.get("success") is False:
+                reason = result.get("message") or "分析失败"
+            else:
+                batch_paths = result["attackPaths"]
+                if not batch_paths:
+                    reason = "未生成攻击路径"
+        except Exception as error:
+            reason = str(error) or type(error).__name__
+        failure = {"threatId": threat_id, "threatName": name, "reason": reason} if reason else None
+        if failure and report:
+            report("step", f"正在构建攻击路径 · 已跳过 {current}：{reason}")
+
+        target_id = str(threat.get("targetAsset") or "")
+        prefix = services.threat_asset_prefix(assets.get(target_id, {"assetId": target_id}))
+        if run_id:
+            try:
+                snapshot = await save_attack_path_batch(run_id, project_name, threat_id, prefix, batch_paths, failure)
+            except Exception as error:
+                return {"success": False, "statusCode": 503, "message": f"{current} 保存失败，已保存的路径可在项目中查看：{error}"}
+        else:
+            snapshot = merge_attack_path_batch(snapshot, project_name, threat_id, prefix, batch_paths, failure)
+
+    active_threats = set(threat_ids)
+    return {
+        "projectName": project_name,
+        "attackPaths": [
+            path for path in snapshot["attackPaths"]
+            if active_threats.intersection(path.get("relatedThreats") or [])
+        ],
+        "skippedThreats": [
+            item for item in snapshot["skippedThreats"] if item["threatId"] in active_threats
+        ],
+        "persisted": bool(run_id),
+    }
 
 
 @router.post("/generate-attack-paths")
-async def generate_attack_paths(request: AttackPathRequest):
+async def generate_attack_paths(request: AttackPathRequest, progress: bool = False):
     payload = to_payload(request)
-    _append_rag(payload, "systemDescription", await _rag_context(["attack-paths", "golden-cases", "corrections"], str(payload.get("threats", ""))))
-    result = run_service(services.generate_attack_paths, payload)
-    if isinstance(result, dict) and result.get("success") is not False:
-        await _maybe_save_step(payload.get("runId"), 4, "attack_paths", result)
-    return result
+    if progress:
+        return progress_response(lambda report: analyze_attack_path_batches(payload, report))
+    return service_response(await analyze_attack_path_batches(payload))
+
+
+def risk_treatment_sources(path, threats_by_id, scenarios_by_id):
+    references = path.get("relatedThreats") or []
+    threats = [threats_by_id[value] for value in references if value in threats_by_id]
+    scenario_id = path.get("relatedDamageScenarioId")
+    if not scenario_id:
+        scenario_ids = {threat.get("relatedDamageScenarioId") for threat in threats} - {None, ""}
+        if len(scenario_ids) != 1:
+            raise ValueError("无法确定关联的损害场景")
+        scenario_id = next(iter(scenario_ids))
+    linked = [threat for threat in threats if threat.get("relatedDamageScenarioId") == scenario_id]
+    if threats and not linked and any(threat.get("relatedDamageScenarioId") for threat in threats):
+        raise ValueError("攻击路径和关联威胁的损害场景编号不一致")
+    target_ids = {threat.get("targetAsset") for threat in linked or threats} - {None, ""}
+    matches = [
+        scenario for asset_id, scenario in scenarios_by_id.get(scenario_id, [])
+        if not target_ids or asset_id in target_ids
+    ]
+    if len(matches) != 1:
+        raise ValueError(f"损害场景 {scenario_id} 缺失或编号不唯一")
+    return matches[0], linked or threats
+
+
+async def analyze_risk_treatment_batches(payload, report=None):
+    paths = payload.get("attackPaths") or []
+    if not paths:
+        return await run_in_threadpool(services.generate_risk_treatment, payload)
+    path_ids = [path.get("attackPathId") for path in paths]
+    if any(not isinstance(path_id, str) or not path_id.strip() for path_id in path_ids) or len(set(path_ids)) != len(path_ids):
+        return {"success": False, "statusCode": 422, "message": "攻击路径编号缺失或重复，请先更新攻击路径分析结果。"}
+
+    run_id = payload.get("runId")
+    assets = payload.get("assets") or []
+    if not assets and run_id:
+        run = await get_run(run_id)
+        assets = next((step["result_data"].get("assets", [])
+                       for step in (run or {}).get("steps", []) if step["step_number"] == 2), [])
+    scenarios_by_id = {}
+    for asset in assets:
+        for scenario in asset.get("damageScenarios") or []:
+            if scenario.get("scenarioId"):
+                scenarios_by_id.setdefault(scenario["scenarioId"], []).append((asset.get("assetId"), scenario))
+    threats_by_id = {threat.get("threatId"): threat for threat in (payload.get("threats") or [])}
+    project_name = payload.get("projectName") or "未命名项目"
+    description = payload.get("systemDescription") or ""
+    if len(description) > 12000:
+        description = description[:9000] + "\n…\n" + description[-3000:]
+
+    snapshot = {}
+    for position, path in enumerate(paths, 1):
+        path_id = path["attackPathId"]
+        name = path.get("attackPathName") or path_id
+        current = f"{position}/{len(paths)} · {path_id} · {name}"
+        if report:
+            report("step", f"正在生成风险处置方案 · {current}")
+        treatments = []
+        reason = ""
+        try:
+            scenario, threats = risk_treatment_sources(path, threats_by_id, scenarios_by_id)
+            batch = {
+                "projectName": project_name, "systemDescription": description,
+                "threats": threats, "attackPaths": [path], "damageScenario": scenario,
+            }
+            query = f"{name} {scenario.get('scenarioName', '')} {path.get('entryPoint', '')}"
+            _append_rag(batch, "systemDescription", (await _rag_context(["regulations", "golden-cases", "corrections"], query))[:6000])
+            result = await run_in_threadpool(services.generate_risk_treatment, batch)
+            treatments = result.get("riskTreatments") or []
+            if not treatments:
+                reason = result.get("message") or "未生成处置方案"
+        except Exception as error:
+            reason = str(error) or type(error).__name__
+        failure = {"attackPathId": path_id, "attackPathName": name, "reason": reason} if reason else None
+        if failure and report:
+            report("step", f"正在生成风险处置方案 · 已跳过 {current}：{reason}")
+
+        if run_id:
+            try:
+                snapshot = await save_risk_treatment_batch(run_id, project_name, path_id, treatments, failure)
+            except Exception as error:
+                return {"success": False, "statusCode": 503, "message": f"{current} 保存失败：{error}"}
+        else:
+            snapshot = merge_risk_treatment_batch(snapshot, project_name, path_id, treatments, failure)
+
+    active = set(path_ids)
+    failures = [item for item in snapshot["skippedPaths"] if item["attackPathId"] in active]
+    failed_ids = {item["attackPathId"] for item in failures}
+    return {
+        "projectName": project_name,
+        "riskTreatments": [item for item in snapshot["riskTreatments"] if item["relatedAttackPath"] in active - failed_ids],
+        "skippedPaths": failures,
+    }
 
 
 @router.post("/generate-risk-treatment")
-async def generate_risk_treatment(request: RiskTreatmentRequest):
+async def generate_risk_treatment(request: RiskTreatmentRequest, progress: bool = False):
     payload = to_payload(request)
-    _append_rag(payload, "systemDescription", await _rag_context(["regulations", "golden-cases", "corrections"], str(payload.get("attackPaths", ""))))
-    result = run_service(services.generate_risk_treatment, payload)
-    if isinstance(result, dict) and result.get("success") is not False:
-        await _maybe_save_step(payload.get("runId"), 5, "risk_treatments", result)
-    return result
+    if progress:
+        return progress_response(lambda report: analyze_risk_treatment_batches(payload, report))
+    return service_response(await analyze_risk_treatment_batches(payload))
 
 
 @router.post("/structure-docx")
@@ -635,6 +955,15 @@ def structure_docx(request: StructureDocxRequest):
 
 def diagram_progress_response(service, payload):
     """Send each completed event on the same connection as its final diagram."""
+    async def generate(report):
+        if "extractedText" in payload:
+            report("ok", f"文档读取完成，提取到 {len(payload['extractedText'])} 个字符。")
+        return await run_in_threadpool(service, payload, report=report)
+
+    return progress_response(generate)
+
+
+def progress_response(generate):
     async def events():
         queue = asyncio.Queue()
         loop = asyncio.get_running_loop()
@@ -647,9 +976,7 @@ def diagram_progress_response(service, payload):
 
         async def produce():
             try:
-                if "extractedText" in payload:
-                    report("ok", f"文档读取完成，提取到 {len(payload['extractedText'])} 个字符。")
-                result = await run_in_threadpool(service, payload, report=report)
+                result = await generate(report)
                 if result.get("success") is False:
                     await queue.put({"type": "error", "message": result["message"]})
                 else:

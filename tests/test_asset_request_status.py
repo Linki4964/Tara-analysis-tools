@@ -1,3 +1,4 @@
+import asyncio
 import json
 import unittest
 from unittest.mock import AsyncMock, patch
@@ -57,16 +58,17 @@ class AssetRequestStatusTests(unittest.TestCase):
         async def rag(_query,_id):
             self.assertEqual(asset_request_status.get(request_id)["phase"],"knowledge")
             return ""
-        def service(_payload):
-            self.assertEqual(asset_request_status.get(request_id)["phase"],"model")
+        def service(_payload, report):
+            report("正在分析资产 1/1：Display")
             return result
         async def save(*args):
             self.assertEqual(asset_request_status.get(request_id)["phase"],"saving")
         with patch.object(routes,"_canvas_asset_rag_context",side_effect=rag), \
-                patch.object(routes,"run_in_threadpool",side_effect=inline_worker), \
-                patch.object(routes.services,"generate_assets",side_effect=service), \
-                patch.object(routes,"_maybe_save_step",side_effect=save):
-            self.assertEqual(inline_result(routes.generate_assets(request)),result)
+                patch.object(routes.services,"generate_diagram_assets",side_effect=service), \
+                patch.object(routes,"_maybe_save_step",side_effect=save), \
+                patch.object(asset_request_status,"update",wraps=asset_request_status.update) as update:
+            self.assertEqual(asyncio.run(routes.generate_assets(request)),result)
+        update.assert_any_call(request_id, "model", "正在分析资产 1/1：Display")
         response = inline_result(routes.get_asset_request_status(request_id))
         status = json.loads(response.body)
         self.assertEqual(status["phase"],"complete")

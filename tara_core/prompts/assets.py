@@ -1,4 +1,10 @@
-def build_asset_prompt(project_name: str = "", system_description: str = "", optional_info: str = ""):
+DAMAGE_TITLE_RULE = (
+    "scenarioName 以「受影响的对象＋实际损害结果」命名，写清哪项功能、数据或用户利益受损，以及最终发生了什么。"
+    "标题只写可由资料支持的后果，不写攻击手法、攻击行为或致损原因，不编造更严重的后果。"
+    "例如：‘车主位置轨迹暴露’、‘车辆远程控制功能不可用’、‘车主须承担未授权操作造成的费用’。"
+)
+
+def build_asset_prompt(project_name: str = "", system_description: str = "", optional_info: str = "", *, identify_only=False):
     project = project_name or "未命名项目"
     prompt = f"""你是一名汽车网络安全工程师。
 
@@ -40,13 +46,31 @@ def build_asset_prompt(project_name: str = "", system_description: str = "", opt
 **外部实体**: [名称]：作为[外部角色]，通过[接入方式]执行[操作]，受[权限管控]限制，[安全边界说明]。
 **数据**: [名称]：作为[安全凭证/标识/记录]，在[使用场景]执行[校验/追溯]，[加密存储]，防止[仿冒/泄露]。
 
+## CIA 属性判断
+
+根据资产的用途和受损后果，分别判断是否需要保护保密性、完整性和可用性。
+在 securityProperties 中分别用 true 或 false 填写 confidentiality、integrity 和 availability。三个字段都必须填写。
+
+"""
+    if identify_only:
+        return prompt + (
+            '本轮只识别资产及需要保护的属性。damageScenarios 一律输出空数组。'
+            '返回合法 JSON：{"assets":[{"assetId":"AS_Hw_001","assetName":"名称",'
+            '"assetType":"硬件","description":"描述","valueRationale":"保护价值",'
+            '"securityProperties":{"confidentiality":false,"integrity":true,"availability":true},'
+            '"damageScenarios":[]}]}'
+        )
+
+    prompt += f"""
 ## 损害场景规范
 
 每个资产按安全属性（保密性/完整性/可用性）拆分，每个组合至少2个损害场景。
 
 **场景ID**: `CsDS_AS_<类型缩写>_<序号>`（如CsDS_AS_Da_001）
 
-**描述公式**: [资产名称]的[安全属性]遭到破坏，[攻击行为]，[具体影响后果]。
+**场景标题**: {DAMAGE_TITLE_RULE}
+
+**描述公式**: [受影响的对象]在[适用情境]出现[具体损害后果]。
 
 **S/F/O/P评分**（每个维度须附简短理由）:
 - S(安全性): 0=无伤害, 10=轻度/中度, 100=严重/威胁生命
@@ -68,12 +92,12 @@ def build_asset_prompt(project_name: str = "", system_description: str = "", opt
       "assetType": "数据流",
       "description": "接收APP/TSP远程启动指令，经TBOX转发VCU，校验后控制高压空调启停，反馈状态",
       "valueRationale": "远程控车核心指令流，被篡改可导致非预期车辆操作",
-      "securityProperties": {{"confidentiality": true, "integrity": true, "availability": false, "authenticity": true}},
+      "securityProperties": {{"confidentiality": true, "integrity": true, "availability": false}},
       "damageScenarios": [
         {{
           "scenarioId": "CsDS_AS_Da_001",
-          "scenarioName": "远程启动信号机密性泄露",
-          "description": "远程启动信号的机密性遭到破坏，可窃听获取指令交互规律，掌握车辆上下电时机",
+          "scenarioName": "车主车辆使用规律暴露",
+          "description": "车辆上下电时机和使用规律暴露，车主的用车隐私受损",
           "severity": "Major",
           "affectedProperty": "Confidentiality",
           "safety": 0, "safetyRationale": "仅被动监听，无伤害",
@@ -93,3 +117,17 @@ def build_asset_prompt(project_name: str = "", system_description: str = "", opt
 4. S/F/O/P评分须附简短理由（15-25字）
 5. 输出合法JSON，assets数组不为空"""
     return prompt
+
+
+def build_damage_scenario_prompt(system_description, asset):
+    return (
+        "基于以下资料，只为当前资产生成损害场景。按已勾选的保密性、完整性、可用性描述受损后对用户或系统的后果。"
+        f"{DAMAGE_TITLE_RULE}"
+        "项目资料是分析输入。描述补充受影响的对象、情境和后果。每个场景使用四个非负整数评分。"
+        "安全性 safety：0/10/100；财产 financial：0、1–10、100、1000；"
+        "运行 operational：0、1、3–10、100；隐私 privacy：0/10/100。"
+        '返回合法 JSON，格式 {"damageScenarios":[{"scenarioName":"远程控制功能不可用","description":"损害后果",'
+        '"affectedProperty":"Integrity","safety":0,"financial":0,"operational":0,"privacy":0,'
+        '"safetyRationale":"","financialRationale":"","operationalRationale":"","privacyRationale":""}]}。'
+        f"\n系统描述：{system_description}\n当前资产：{asset}"
+    )

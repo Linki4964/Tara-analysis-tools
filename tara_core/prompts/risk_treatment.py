@@ -1,4 +1,4 @@
-def build_risk_treatment_prompt(project_name: str = "", system_description: str = "", threats=None, attack_paths=None):
+def build_risk_treatment_prompt(project_name: str = "", system_description: str = "", threats=None, attack_paths=None, *, damage_scenario=None):
     threats = threats or []
     attack_paths = attack_paths or []
 
@@ -22,6 +22,19 @@ def build_risk_treatment_prompt(project_name: str = "", system_description: str 
         )
     threat_list = "\n".join(threat_lines) if threat_lines else "(无)"
 
+    score_context = ""
+    if damage_scenario is not None:
+        path = attack_paths[0]
+        score_context = (
+            f"\n## 当前损害场景与后端评分\n"
+            f"场景 {damage_scenario.get('scenarioId', '')}：{str(damage_scenario.get('scenarioName') or '')[:180]}\n"
+            f"{str(damage_scenario.get('description') or '')[:1000]}\n"
+            f"路径入口：{str(path.get('entryPoint') or '')[:200]}；潜在后果：{str(path.get('consequence') or '')[:400]}\n"
+            f"影响等级 IL={path['impactLevelScore']}，可行性 AL={path['attackFeasibilityLevel']}，"
+            f"风险等级 SL={path['securityRiskLevel']}，处置决策={path['recommendedTreatmentDecision']}。\n"
+            "只针对本轮路径和场景提出处置建议，沿用计算结果。验证说明用待执行的措施或验收条件表达。"
+        )
+
     project = project_name or "未命名项目"
     return f"""你是一名汽车网络安全风险处置专家。请根据ISO/SAE 21434，为以下攻击路径制定风险处置方案，包括网络安全目标(CsGO)、需求(Requirement)和声明(CsCL)。
 
@@ -36,6 +49,7 @@ def build_risk_treatment_prompt(project_name: str = "", system_description: str 
 
 ## 攻击路径
 {ap_list}
+{score_context}
 
 ## 处置决策规则
 
@@ -87,7 +101,7 @@ def build_risk_treatment_prompt(project_name: str = "", system_description: str 
       "cybersecurityGoal": "远程控制信号需加密传输，防中间人攻击与篡改",
       "cybersecurityRequirement": "1.TLS 1.3加密传输 2.HMAC-SHA256签名校验 3.频率限制（10条/分钟）",
       "cybersecurityClaimId": "CsCL_VIU_001",
-      "cybersecurityClaim": "经验证TBOX-TSP通信已启用TLS 1.3，抓包确认无明文传输"
+      "cybersecurityClaim": "验收时确认TBOX-TSP通信使用TLS 1.3且无明文传输"
     }},
     {{
       "treatmentId": "RT-002",

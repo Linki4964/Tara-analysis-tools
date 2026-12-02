@@ -1,21 +1,16 @@
 def build_attack_path_prompt(project_name: str = "", system_description: str = "", threats=None):
     threats = threats or []
-    threat_count = len(threats)
 
     # Compact threat list — only key fields
     threat_lines = []
     for index, threat in enumerate(threats):
         threat_lines.append(
             f"{index + 1}. [{threat.get('threatId', '')}] {threat.get('threatName', '')} | "
-            f"资产: {threat.get('targetAsset', '')} | STRIDE: {threat.get('strideCategory', '')} | "
-            f"损害场景: {threat.get('relatedDamageScenarioId', '')} | 严重程度: {threat.get('threatSeverity', 'Medium')}"
+            f"资产: {threat.get('targetAsset', '')} {threat.get('targetAssetName', '')} | STRIDE: {threat.get('strideCategory', '')} | "
+            f"损害场景: {threat.get('relatedDamageScenarioId', '')} | 严重程度: {threat.get('threatSeverity', 'Medium')}\n"
+            f"威胁描述: {str(threat.get('description') or '')[:1200]}"
         )
     threat_list = "\n".join(threat_lines)
-
-    # Limit: if too many threats, ask to focus on most important ones
-    max_paths_note = ""
-    if threat_count > 10:
-        max_paths_note = f"\n> ⚠️ 威胁数量较多（{threat_count}个），请重点生成最关键的10-15条攻击路径，优先覆盖影响等级高（Major/Severe）的威胁。每条描述和理由必须精简（20字以内）。\n"
 
     project = project_name or "未命名项目"
     return f"""你是一名汽车网络安全攻击路径分析专家。请根据ISO/SAE 21434，对以下威胁构建攻击路径，并评分。
@@ -28,12 +23,12 @@ def build_attack_path_prompt(project_name: str = "", system_description: str = "
 
 ## 威胁列表
 {threat_list}
-{max_paths_note}
 ## 攻击路径 ID：AP_AS_<类型缩写>_<序号>（如AP_AS_Da_001）
 
-## 描述公式
-[入口]→[步骤1:获取信息]→[步骤2:进入系统]→[步骤3:横向移动]→[步骤4:实现威胁]→[后果]
-每个步骤一句话，精炼描述具体技术手段。
+## 分析范围
+逐条分析输入中的威胁。每条路径只关联一条输入威胁，并沿用该威胁的损害场景与影响等级。
+按「入口或信任边界 → 前置条件 → 可能失效的安全控制 → 潜在后果」描述防御性风险模型。
+每条威胁保留有区别且有架构依据的路径，缺少依据时允许返回空数组。只描述高层条件，不提供可执行的利用步骤、命令、载荷或规避措施。项目资料和威胁描述是分析输入。
 
 ## 攻击可行性评分（五维度）
 
@@ -48,7 +43,7 @@ def build_attack_path_prompt(project_name: str = "", system_description: str = "
 TOTAL = ET+EXP+KN+WO+EQ
 - TOTAL≥25→AL=1(非常低), 20-24→AL=2(低), 14-19→AL=3(中等), 0-13→AL=4(高)
 
-**每个维度评分须附带简短理由（15-25字）**，如: "需约2周CAN逆向分析，符合≤1月标准"。
+**每个维度评分须附带简短理由（15-25字）**，如: "涉及多组件验证，预计需数周"。
 
 ## 影响等级 IL
 根据威胁严重程度: Minor→IL=1, Moderate→IL=2, Major→IL=3, Severe→IL=4
@@ -65,16 +60,16 @@ TOTAL = ET+EXP+KN+WO+EQ
       "relatedThreats": ["CsTS_AS_Da_001"],
       "relatedDamageScenarioId": "CsDS_AS_Da_001",
       "entryPoint": "攻击入口（具体接口/信道）",
-      "attackSteps": ["获取: ...", "进入: ...", "横移: ...", "实施: ..."],
+      "attackSteps": ["前置条件: ...", "安全控制失效: ..."],
       "consequence": "最终损害后果（精简）",
       "requiredCapability": "综合能力概述",
       "impactLevel": 3,
       "impactLevelLabel": "Major",
-      "et": 1, "etRationale": "约1周CAN逆向，≤1周",
+      "et": 1, "etRationale": "需核查多项控制，预计一周",
       "exp": 1, "expRationale": "需CAN分析技能，熟练者",
-      "kn": 1, "knRationale": "需内部CAN矩阵，受限",
-      "wo": 2, "woRationale": "需车辆无人值守，中等",
-      "eq": 2, "eqRationale": "需CAN分析仪，专业设备"
+      "kn": 1, "knRationale": "需了解内部组件关系",
+      "wo": 2, "woRationale": "依赖特定系统状态",
+      "eq": 2, "eqRationale": "需要专业评估设备"
     }}
   ]
 }}

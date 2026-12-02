@@ -145,14 +145,13 @@ function ShapeGlyph({ s }: { s: DrawShape }) {
   if (s.kind === 'rect' || s.kind === 'dashedRect') {
     const vehicle = s.flowType === 'system_boundary';
     const role = s.flowType === 'component' && s.isAssessmentRole;
-    const orphan = s.flowType === 'component' && s.orphan && !s.isTargetItem && !role;
     const dashed = s.kind === 'dashedRect' || s.dashed;
     return (
       <g>
         <rect
           x={x} y={y} width={w} height={h} rx={rx}
-          fill={role ? "#f1f5f9" : s.fill} stroke={orphan ? "#171717" : s.stroke} strokeWidth={orphan ? 2 : s.strokeWidth}
-          strokeDasharray={orphan || dashed ? '8 5' : undefined}
+          fill={role ? "#f1f5f9" : s.fill} stroke={s.stroke} strokeWidth={s.strokeWidth}
+          strokeDasharray={dashed ? '8 5' : undefined}
         />
         {s.headerFill && (
           <>
@@ -195,7 +194,7 @@ function ShapeGlyph({ s }: { s: DrawShape }) {
         {!dashed && !s.headerFill && text && (() => {
           const lines = text.split('\n');
           const lineHeight = (s.fontSize || 13) * 1.25;
-          const note = role ? '外部威胁角色' : orphan && s.isBoundaryInterface ? '接口归属/通信待确认' : '';
+          const note = role ? '外部威胁角色' : '';
           const firstY = y + h / 2 - ((lines.length - 1) * lineHeight) / 2 - (note ? 8 : 0);
           return (
             <text
@@ -223,7 +222,7 @@ function ShapeGlyph({ s }: { s: DrawShape }) {
     <ellipse
       cx={x + w / 2} cy={y + h / 2}
       rx={Math.max(0.5, w / 2)} ry={Math.max(0.5, h / 2)}
-      fill={s.fill} stroke={s.orphan ? "#b45309" : s.stroke} strokeWidth={s.orphan ? 2.5 : s.strokeWidth}
+      fill={s.fill} stroke={s.stroke} strokeWidth={s.strokeWidth}
       strokeDasharray={s.dashed ? '8 5' : undefined}
     />
   );

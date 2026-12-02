@@ -6,7 +6,6 @@ const evidenceChecks: { property: keyof SecurityProperties; label: string; quest
   { property: 'confidentiality', label: '保密性', question: '是否具备访问控制和数据保护措施的评审证据？' },
   { property: 'integrity', label: '完整性', question: '是否具备数据完整性校验及变更管理的评审证据？' },
   { property: 'availability', label: '可用性', question: '是否具备故障处理及恢复机制的评审证据？' },
-  { property: 'authenticity', label: '真实性', question: '是否具备身份验证及授权管理的评审证据？' },
 ];
 
 type Probe = { kind: 'idle' | 'loading' } | { kind: 'ok' | 'error'; detail: string };

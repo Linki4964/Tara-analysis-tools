@@ -1,5 +1,5 @@
 import { del, get, patch, post, upload, type DiagramProgress } from './client';
-import type { ApiConfig, Asset, AttackPath, ConfigsList, Health, ItemDefinition, ProviderSpec, RiskTreatment, RunDetail, RunSummary, SavedConfig, Threat, UploadedDocument } from '../types/tara';
+import type { ApiConfig, Asset, AttackPath, ConfigsList, Health, ItemDefinition, ProviderSpec, RiskTreatment, RunDetail, RunSummary, SavedConfig, SkippedAttackThreat, SkippedRiskPath, Threat, UploadedDocument } from '../types/tara';
 import type { ArchModel, DiagramCounts, ModelChanges } from '../diagram/types';
 
 import type { DomainGraph } from '../diagram/domainGraph';
@@ -59,6 +59,8 @@ export const taraApi = {
       '/api/extract-item-definition',
       payload
     ),
+  saveAssets: (runId: string, assets: Asset[]) =>
+    post<{ success: boolean; assets: Asset[] }>(`/api/runs/${encodeURIComponent(runId)}/assets`, { assets }),
   saveItems: (runId: string, payload: { items: ItemDefinition[]; systemDescription: string; fromDiagram: boolean }) =>
     post<{ success: boolean }>(`/api/runs/${encodeURIComponent(runId)}/item-definition`, payload),
   extractDiagramItems: (payload: { projectName?: string; diagram: { name: string; shapes: unknown[] }; runId?: string }) =>
@@ -80,14 +82,16 @@ export const taraApi = {
     post<GenerateDiagramResult>(report ? '/api/generate-diagram?progress=true' : '/api/generate-diagram', payload, report),
   previewAssetInventory: (sourceText: string) =>
     post<{ success: boolean; previewOnly: true; candidates: { name: string; category: string; description: string }[] }>('/api/preview-asset-inventory', {sourceText}),
-  generateAssets: (payload: { projectName: string; systemDescription: string; optionalInfo?: string; runId?: string; fromDiagram?: boolean; progressId?: string }) =>
+  generateAssets: (payload: { projectName: string; systemDescription: string; optionalInfo?: string; runId?: string; fromDiagram?: boolean; progressId?: string; identifyOnly?: boolean }) =>
     post<{ projectName: string; assets: Asset[] }>('/api/generate-assets', payload),
   assetRequestStatus: (progressId: string) =>
     get<{ success: true; phase: string; detail: string; elapsedSeconds: number; phaseSeconds: number }>(`/api/asset-request-status/${encodeURIComponent(progressId)}`),
-  analyzeThreats: (payload: { projectName: string; systemDescription: string; assets: Asset[]; runId?: string }) =>
-    post<{ projectName: string; threats: Threat[] }>('/api/analyze-threats', payload),
-  generateAttackPaths: (payload: { projectName: string; systemDescription: string; assets: Asset[]; threats: Threat[]; runId?: string }) =>
-    post<{ projectName: string; attackPaths: AttackPath[] }>('/api/generate-attack-paths', payload),
+  generateDamageScenarios: (payload: { systemDescription: string; assets: Asset[]; runId?: string }, report: DiagramProgress) =>
+    post<{ assets: Asset[] }>('/api/generate-damage-scenarios?progress=true', payload, report),
+  analyzeThreats: (payload: { projectName: string; systemDescription: string; assets: Asset[]; runId?: string }, report?: DiagramProgress) =>
+    post<{ projectName: string; threats: Threat[] }>(`/api/analyze-threats?progress=${!!report}`, payload, report),
+  generateAttackPaths: (payload: { projectName: string; systemDescription: string; assets: Asset[]; threats: Threat[]; runId?: string }, report?: DiagramProgress) =>
+    post<{ projectName: string; attackPaths: AttackPath[]; skippedThreats: SkippedAttackThreat[]; persisted: boolean }>(`/api/generate-attack-paths?progress=${!!report}`, payload, report),
   generateRiskTreatment: (payload: {
     projectName: string;
     systemDescription: string;
@@ -95,7 +99,7 @@ export const taraApi = {
     threats: Threat[];
     attackPaths: AttackPath[];
     runId?: string;
-  }) => post<{ projectName: string; riskTreatments: RiskTreatment[] }>('/api/generate-risk-treatment', payload),
+  }, report?: DiagramProgress) => post<{ projectName: string; riskTreatments: RiskTreatment[]; skippedPaths: SkippedRiskPath[] }>(`/api/generate-risk-treatment?progress=${!!report}`, payload, report),
 
   // ---- Excel Export (binary download) ----
   exportExcel: async (payload: {

@@ -411,6 +411,29 @@ def score_attack_path(path: dict[str, Any], related_threats: list[dict[str, Any]
     return scored
 
 
+def score_risk_from_sources(scenario, path):
+    """Combine the scenario's impact with the path's feasibility."""
+    impact_fields = (
+        ("safety", "safetyScore", "S"), ("financial", "financialScore", "F"),
+        ("operational", "operationalScore", "O"), ("privacy", "privacyScore", "P"),
+    )
+    scored_scenario = dict(scenario)
+    if any(_pick(scenario, *fields) is not None for fields in impact_fields):
+        scored_scenario = score_damage_scenario(scenario)
+    impact = scored_scenario.get("damageImpactLevel") or scenario.get("severity")
+    if not impact or str(impact).strip().lower() in ("unknown", "n/a", "-"):
+        raise ValueError("损害场景缺少影响评分或等级")
+
+    dimensions = ("et", "exp", "kn", "wo", "eq")
+    score_input = {**path, "impactLevel": impact}
+    if any(path.get(key) is None for key in dimensions):
+        score_input = {key: value for key, value in score_input.items() if key not in dimensions}
+        if not any(path.get(key) is not None for key in ("attackFeasibilityLevel", "attackFeasibilityScore", "attackFeasibility")):
+            raise ValueError("攻击路径缺少可行性评分或等级")
+    scored_path = score_attack_path(score_input)
+    return scored_scenario, scored_path
+
+
 def enrich_treatment(treatment: dict[str, Any], attack_path: dict[str, Any] | None) -> dict[str, Any]:
     """Enrich a risk treatment record with scoring from its associated attack path.
 

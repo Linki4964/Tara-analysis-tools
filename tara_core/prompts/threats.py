@@ -8,9 +8,12 @@ def build_threat_prompt(project_name: str = "", system_description: str = "", as
         asset_name = asset.get("assetName", "")
         asset_type = asset.get("assetType", "")
         scenarios = asset.get("damageScenarios") or []
-        scenario_refs = ", ".join(
-            f"{s.get('scenarioId', '?')}[{s.get('affectedProperty', '?')}]"
-            for s in scenarios
+        scenario_refs = "; ".join(
+            f"{scenario.get('scenarioId', '?')}[{scenario.get('affectedProperty', '?')}] "
+            f"{str(scenario.get('scenarioName') or '')[:160]} "
+            f"影响等级:{scenario.get('damageImpactLevel') or scenario.get('severity') or '?'} "
+            f"后果:{str(scenario.get('description') or '')[:280]}"
+            for scenario in scenarios
         )
         asset_lines.append(
             f"{index+1}. [{asset_id}] {asset_name} ({asset_type}) | "
@@ -81,5 +84,5 @@ def build_threat_prompt(project_name: str = "", system_description: str = "", as
 1. 每个损害场景至少1个威胁，每个威胁只一种STRIDE
 2. 描述以[[STRIDE类别]]开头，从攻击者视角编写，结尾标注关联CsDS
 3. threatId前缀与目标资产类型一致
-4. threatSeverity继承损害场景影响等级
-5. 输出合法JSON"""
+4. threatSeverity继承损害场景影响等级，targetAsset 与 relatedDamageScenarioId 必须引用本轮输入中的对应编号
+5. 仅描述威胁与潜在影响，输出合法JSON"""

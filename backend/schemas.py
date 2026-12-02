@@ -26,6 +26,7 @@ class AssetRequest(BaseModel):
     runId: Optional[str] = None
     fromDiagram: bool = False
     progressId: Optional[str] = None
+    identifyOnly: bool = False
 
 
 class AssetInventoryPreviewRequest(BaseModel):
